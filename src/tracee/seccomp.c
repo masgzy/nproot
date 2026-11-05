@@ -3,6 +3,13 @@
 #include <unistd.h>    /* getpgid, */
 #include <utime.h>     /* utimbuf, */
 #include <sys/vfs.h>   /* statfs64 */
+/* musl aliases the LFS64 statfs API only with _LARGEFILE64_SOURCE,
+ * while its native statfs is 64-bit anyway.  glibc and bionic
+ * provide statfs64(3) directly. */
+#if !defined(__GLIBC__) && !defined(__BIONIC__) && !defined(statfs64)
+#define statfs64 statfs
+#endif
+
 #include <string.h>    /* memset   */
 #include <linux/net.h> /* SYS_SENDMMSG */
 #include <assert.h>    /* assert(3), */

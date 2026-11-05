@@ -24,6 +24,15 @@
 #include <sys/time.h>		/* prlimit(2), */
 #include <sys/resource.h>	/* prlimit(2), */
 
+
+/* musl exposes prlimit64(2) with _GNU_SOURCE, but aliases the
+ * rlimit64 type only with _LARGEFILE64_SOURCE; its struct rlimit
+ * is 64-bit anyway, so alias the type when the libc doesn't
+ * provide it.  glibc and bionic always define struct rlimit64. */
+#if !defined(__GLIBC__) && !defined(__BIONIC__) && !defined(rlimit64)
+#define rlimit64 rlimit
+#endif
+
 #include "tracee/tracee.h"
 #include "tracee/reg.h"
 #include "tracee/mem.h"

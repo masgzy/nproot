@@ -12,6 +12,18 @@
 #include <sys/un.h>
 
 #include <unistd.h>
+/* TEMP_FAILURE_RETRY is a glibc extension (also in bionic); musl
+ * doesn't define it, so provide the classic implementation. */
+#ifndef TEMP_FAILURE_RETRY
+#define TEMP_FAILURE_RETRY(expression)                             \
+	(__extension__                                                     \
+	 ({ long int __result;                                             \
+	    do                                                             \
+	      __result = (long int) (expression);                          \
+	    while (__result == -1L && errno == EINTR);                     \
+	    __result; }))
+#endif
+
 #include <assert.h> /* assert */
 #include <sys/errno.h> /* E* */
 #include <sys/stat.h> /* S_IR */

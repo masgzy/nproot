@@ -10,42 +10,42 @@
 #endif
 
 static const char *recommended_bindings[] = {
-	"/etc/host.conf",
-	"/etc/hosts",
-	"/etc/hosts.equiv",
-	"/etc/mtab",
-	"/etc/netgroup",
-	"/etc/networks",
-	"/etc/passwd",
-	"/etc/group",
-	"/etc/nsswitch.conf",
-	"/etc/resolv.conf",
-	"/etc/localtime",
-	"/dev/",
-	"/sys/",
-	"/proc/",
-	"/tmp/",
-	"/run/",
-	"/var/run/dbus/system_bus_socket",
-/*	"/var/tmp/kdecache-$LOGNAME", */
-	"$HOME",
-	"*path*",
-	NULL,
+        "/etc/host.conf",
+        "/etc/hosts",
+        "/etc/hosts.equiv",
+        "/etc/mtab",
+        "/etc/netgroup",
+        "/etc/networks",
+        "/etc/passwd",
+        "/etc/group",
+        "/etc/nsswitch.conf",
+        "/etc/resolv.conf",
+        "/etc/localtime",
+        "/dev/",
+        "/sys/",
+        "/proc/",
+        "/tmp/",
+        "/run/",
+        "/var/run/dbus/system_bus_socket",
+/*      "/var/tmp/kdecache-$LOGNAME", */
+        "$HOME",
+        "*path*",
+        NULL,
 };
 
 static const char *recommended_su_bindings[] = {
-	"/etc/host.conf",
-	"/etc/hosts",
-	"/etc/nsswitch.conf",
-	"/etc/resolv.conf",
-	"/dev/",
-	"/sys/",
-	"/proc/",
-	"/tmp/",
-	"/run/shm",
-	"$HOME",
-	"*path*",
-	NULL,
+        "/etc/host.conf",
+        "/etc/hosts",
+        "/etc/nsswitch.conf",
+        "/etc/resolv.conf",
+        "/dev/",
+        "/sys/",
+        "/proc/",
+        "/tmp/",
+        "/run/shm",
+        "$HOME",
+        "*path*",
+        NULL,
 };
 
 static int handle_option_r(Tracee *tracee, const Cli *cli, const char *value);
@@ -74,234 +74,212 @@ static int pre_initialize_bindings(Tracee *, const Cli *, size_t, char *const *,
 static int post_initialize_exe(Tracee *, const Cli *, size_t, char *const *, size_t);
 
 static Cli proot_cli = {
-	.version  = VERSION,
-	.name     = "proot",
-	.subtitle = "chroot, mount --bind, and binfmt_misc without privilege/setup",
-	.synopsis = "proot [option] ... [command]",
-	.colophon = "Visit http://proot.me for help, bug reports, suggestions, patchs, ...\n\
-Copyright (C) 2015 STMicroelectronics, licensed under GPL v2 or later.",
-	.logo = "\
- _____ _____              ___\n\
-|  __ \\  __ \\_____  _____|   |_\n\
-|   __/     /  _  \\/  _  \\    _|\n\
-|__|  |__|__\\_____/\\_____/\\____|",
+        .version  = VERSION,
+        .name     = "nproot",
+        .subtitle = "无需提权与配置的 chroot、mount --bind 和 binfmt_misc",
+        .synopsis = "nproot [option] ... [command]",
+        .colophon = "访问 https://github.com/masgzy/nproot 获取帮助、报告缺陷、提建议或提交补丁。\n\
+版权所有 (C) 2015 STMicroelectronics，依 GPL v2 或更高版本许可；以 nproot 名称依 GPL v3 或更高版本分发。",
+        .logo = "\
+nproot -- no-ptrace proot / neo proot",
 
-	.pre_initialize_bindings = pre_initialize_bindings,
-	.post_initialize_exe = post_initialize_exe,
+        .pre_initialize_bindings = pre_initialize_bindings,
+        .post_initialize_exe = post_initialize_exe,
 
-	.options = {
-	{ .class = "Regular options",
-	  .arguments = {
-		{ .name = "-r", .separator = ' ', .value = "path" },
-		{ .name = "--rootfs", .separator = '=', .value = "path" },
-		{ .name = NULL, .separator = '\0', .value = NULL } },
-	  .handler = handle_option_r,
-	  .description = "Use *path* as the new guest root file-system, default is /.",
-	  .detail = "\tThe specified path typically contains a Linux distribution where\n\
-\tall new programs will be confined.  The default rootfs is /\n\
-\twhen none is specified, this makes sense when the bind mechanism\n\
-\tis used to relocate host files and directories, see the -b\n\
-\toption and the Examples section for details.\n\
-\t\n\
-\tIt is recommended to use the -R or -S options instead.",
-	},
-	{ .class = "Regular options",
-	  .arguments = {
-		{ .name = "-b", .separator = ' ', .value = "path" },
-		{ .name = "--bind", .separator = '=', .value = "path" },
-		{ .name = "-m", .separator = ' ', .value = "path" },
-		{ .name = "--mount", .separator = '=', .value = "path" },
-		{ .name = NULL, .separator = '\0', .value = NULL } },
-	  .handler = handle_option_b,
-	  .description = "Make the content of *path* accessible in the guest rootfs.",
-	  .detail = "\tThis option makes any file or directory of the host rootfs\n\
-\taccessible in the confined environment just as if it were part of\n\
-\tthe guest rootfs.  By default the host path is bound to the same\n\
-\tpath in the guest rootfs but users can specify any other location\n\
-\twith the syntax: -b *host_path*:*guest_location*.  If the\n\
-\tguest location is a symbolic link, it is dereferenced to ensure\n\
-\tthe new content is accessible through all the symbolic links that\n\
-\tpoint to the overlaid content.  In most cases this default\n\
-\tbehavior shouldn't be a problem, although it is possible to\n\
-\texplicitly not dereference the guest location by appending it the\n\
-\t! character: -b *host_path*:*guest_location!*.",
-	},
-	{ .class = "Regular options",
-	  .arguments = {
-		{ .name = "-q", .separator = ' ', .value = "command" },
-		{ .name = "--qemu", .separator = '=', .value = "command" },
-		{ .name = NULL, .separator = '\0', .value = NULL } },
-	  .handler = handle_option_q,
-	  .description = "Execute guest programs through QEMU as specified by *command*.",
-	  .detail = "\tEach time a guest program is going to be executed, PRoot inserts\n\
-\tthe QEMU user-mode command in front of the initial request.\n\
-\tThat way, guest programs actually run on a virtual guest CPU\n\
-\temulated by QEMU user-mode.  The native execution of host programs\n\
-\tis still effective and the whole host rootfs is bound to\n\
-\t/host-rootfs in the guest environment.",
-	},
-	{ .class = "Regular options",
-	  .arguments = {
-		{ .name = "-w", .separator = ' ', .value = "path" },
-		{ .name = "--pwd", .separator = '=', .value = "path" },
-		{ .name = "--cwd", .separator = '=', .value = "path" },
-		{ .name = NULL, .separator = '\0', .value = NULL } },
-	  .handler = handle_option_w,
-	  .description = "Set the initial working directory to *path*.",
-	  .detail = "\tSome programs expect to be launched from a given directory but do\n\
-\tnot perform any chdir by themselves.  This option avoids the\n\
-\tneed for running a shell and then entering the directory manually.",
-	},
-	{ .class = "Regular options",
-	  .arguments = {
-		{ .name = "--kill-on-exit", .separator = '\0', .value = NULL },
-		{ .name = NULL, .separator = '\0', .value = NULL } },
-	  .handler = handle_option_kill_on_exit,
-	  .description = "Kill all processes on command exit.",
-	  .detail = "\tWhen the executed command leaves orphean or detached processes\n\
-\taround, proot waits until all processes possibly terminate. This option forces\n\
-\tthe immediate termination of all tracee processes when the main command exits.",
-	},
-	{ .class = "Regular options",
-	  .arguments = {
-		{ .name = "-v", .separator = ' ', .value = "value" },
-		{ .name = "--verbose", .separator = '=', .value = "value" },
-		{ .name = NULL, .separator = '\0', .value = NULL } },
-	  .handler = handle_option_v,
-	  .description = "Set the level of debug information to *value*.",
-	  .detail = "\tThe higher the integer value is, the more detailed debug\n\
-\tinformation is printed to the standard error stream.  A negative\n\
-\tvalue makes PRoot quiet except on fatal errors.",
-	},
-	{ .class = "Regular options",
-	  .arguments = {
-		{ .name = "-V", .separator = '\0', .value = NULL },
-		{ .name = "--version", .separator = '\0', .value = NULL },
-		{ .name = "--about", .separator = '\0', .value = NULL },
-		{ .name = NULL, .separator = '\0', .value = NULL } },
-	  .handler = handle_option_V,
-	  .description = "Print version, copyright, license and contact, then exit.",
-	  .detail = "",
-	},
-	{ .class = "Regular options",
-	  .arguments = {
-		{ .name = "-h", .separator = '\0', .value = NULL },
-		{ .name = "--help", .separator = '\0', .value = NULL },
-		{ .name = "--usage", .separator = '\0', .value = NULL },
-		{ .name = NULL, .separator = '\0', .value = NULL } },
-	  .handler = handle_option_h,
-	  .description = "Print the version and the command-line usage, then exit.",
-	  .detail = "",
-	},
-	{ .class = "Extension options",
-	  .arguments = {
-		{ .name = "-k", .separator = ' ', .value = "string" },
-		{ .name = "--kernel-release", .separator = '=', .value = "string" },
-		{ .name = NULL, .separator = '\0', .value = NULL } },
-	  .handler = handle_option_k,
-	  .description = "Make current kernel appear as kernel release *string*.",
-	  .detail = "\tIf a program is run on a kernel older than the one expected by its\n\
-\tGNU C library, the following error is reported: \"FATAL: kernel too\n\
-\told\".  To be able to run such programs, PRoot can emulate some of\n\
-\tthe features that are available in the kernel release specified by\n\
-\t*string* but that are missing in the current kernel.",
-	},
-	{ .class = "Extension options",
-	  .arguments = {
-		{ .name = "-0", .separator = '\0', .value = NULL },
-		{ .name = "--root-id", .separator = '\0', .value = NULL },
-		{ .name = NULL, .separator = '\0', .value = NULL } },
-	  .handler = handle_option_0,
-	  .description = "Make current user appear as \"root\" and fake its privileges.",
-	  .detail = "\tSome programs will refuse to work if they are not run with \"root\"\n\
-\tprivileges, even if there is no technical reason for that.  This\n\
-\tis typically the case with package managers.  This option allows\n\
-\tusers to bypass this kind of limitation by faking the user/group\n\
-\tidentity, and by faking the success of some operations like\n\
-\tchanging the ownership of files, changing the root directory to\n\
-\t/, ...  Note that this option is quite limited compared to\n\
-\tfakeroot.",
-	},
-	{ .class = "Extension options",
-	  .arguments = {
-		{ .name = "-i", .separator = ' ', .value = "string" },
-		{ .name = "--change-id", .separator = '=', .value = "string" },
-		{ .name = NULL, .separator = '\0', .value = NULL } },
-	  .handler = handle_option_i,
-	  .description = "Make current user and group appear as *string* \"uid:gid\".",
-	  .detail = "\tThis option makes the current user and group appear as uid and\n\
-\tgid.  Likewise, files actually owned by the current user and\n\
-\tgroup appear as if they were owned by uid and gid instead.\n\
-\tNote that the -0 option is the same as -i 0:0.",
-	},
-	{ .class = "Extension options",
-	  .arguments = {
-		{ .name = "--link2symlink", .separator = '\0', .value = NULL },
-                { .name = "-l", .separator = '\0', .value = NULL },
-		{ .name = NULL, .separator = '\0', .value = NULL } },
-	  .handler = handle_option_link2symlink,
-	  .description = "Replace hard links with symlinks, pretending they are really hardlinks",
-	  .detail = "\tEmulates hard links with symbolic links when SELinux policies\n\
-\tdo not allow hard links.",
-	},
-	{ .class = "Extension options",
-	  .arguments = {
-		{ .name = "--sysvipc", .separator = '\0', .value = NULL },
-		{ .name = NULL, .separator = '\0', .value = NULL } },
-	  .handler = handle_option_sysvipc,
-	  .description = "Handle System V IPC syscalls in proot",
-	  .detail = "\tHandles System V IPC syscalls (shmget, semget, msgget, etc.)\n\
-\tsyscalls inside proot. IPC is handled inside proot and launching 2 proot instances\n\
-\twill lead to 2 different IPC Namespaces",
-	},
-#if defined(__ANDROID__) || defined(__BIONIC__)
-	{ .class = "Extension options",
-	  .arguments = {
-		{ .name = "--ashmem-memfd", .separator = '\0', .value = NULL },
-		{ .name = NULL, .separator = '\0', .value = NULL } },
-          .handler = handle_option_ashmem_memfd,
-          .description = "Emulate memfd_create support through ashmem and simulate fstat.st_size for ashmem",
+        .options = {
+        { .class = "常规选项",
+          .arguments = {
+                { .name = "-r", .separator = ' ', .value = "path" },
+                { .name = "--rootfs", .separator = '=', .value = "path" },
+                { .name = NULL, .separator = '\0', .value = NULL } },
+          .handler = handle_option_r,
+          .description = "把 *path* 用作新的容器根文件系统，默认为 /。",
+          .detail = "\t指定的路径通常包含一个完整的 Linux 发行版，之后运行的程序将\n"
+                "\t全部被限制在其中。未指定时默认根文件系统为 /，这在借助绑定\n"
+                "\t机制重定位宿主文件和目录时有意义，详见 -b 选项与示例部分。\n"
+                "\t\n"
+                "\t建议改用 -R 或 -S 选项。",
+        },
+        { .class = "常规选项",
+          .arguments = {
+                { .name = "-b", .separator = ' ', .value = "path" },
+                { .name = "--bind", .separator = '=', .value = "path" },
+                { .name = "-m", .separator = ' ', .value = "path" },
+                { .name = "--mount", .separator = '=', .value = "path" },
+                { .name = NULL, .separator = '\0', .value = NULL } },
+          .handler = handle_option_b,
+          .description = "让 *path* 的内容在容器根文件系统中可见。",
+          .detail = "\t该选项让宿主根文件系统的任意文件或目录在受限环境中可见，\n"
+                "\t效果如同它本来就是容器根文件系统的一部分。默认把宿主路径\n"
+                "\t绑定到容器内的相同路径，但也可以用语法\n"
+                "\t-b *宿主路径*:*容器位置* 指定其他位置。若容器位置本身是符号\n"
+                "\t链接，会自动解引用，以保证指向该内容的所有符号链接都能\n"
+                "\t访问到新的内容。多数情况下默认行为没有问题；如需显式禁止\n"
+                "\t解引用，可在容器位置末尾加 ! 字符：-b *宿主路径*:*容器位置!*。",
+        },
+        { .class = "常规选项",
+          .arguments = {
+                { .name = "-q", .separator = ' ', .value = "command" },
+                { .name = "--qemu", .separator = '=', .value = "command" },
+                { .name = NULL, .separator = '\0', .value = NULL } },
+          .handler = handle_option_q,
+          .description = "按 *command* 指定的方式，通过 QEMU 执行容器内程序。",
+          .detail = "\t每当要执行容器内程序时，PRoot 都会把 QEMU 用户态命令插到原始\n"
+                "\t请求前面。这样容器内程序实际上运行在 QEMU 用户态模拟的\n"
+                "\t虚拟 CPU 上。宿主程序仍可原生执行，且整个宿主根文件系统会\n"
+                "\t被绑定到容器环境中的 /host-rootfs。",
+        },
+        { .class = "常规选项",
+          .arguments = {
+                { .name = "-w", .separator = ' ', .value = "path" },
+                { .name = "--pwd", .separator = '=', .value = "path" },
+                { .name = "--cwd", .separator = '=', .value = "path" },
+                { .name = NULL, .separator = '\0', .value = NULL } },
+          .handler = handle_option_w,
+          .description = "把初始工作目录设为 *path*。",
+          .detail = "\t有些程序要求从指定目录启动，但自己并不执行 chdir。该选项\n"
+                "\t省去了先启动 shell 再手动进入目录的步骤。",
+        },
+        { .class = "常规选项",
+          .arguments = {
+                { .name = "--kill-on-exit", .separator = '\0', .value = NULL },
+                { .name = NULL, .separator = '\0', .value = NULL } },
+          .handler = handle_option_kill_on_exit,
+          .description = "命令退出时杀掉所有进程。",
+          .detail = "\t当所执行的命令遗留了孤儿或脱离的进程时，proot 会一直等到\n"
+                "\t这些进程可能结束为止。该选项强制在主命令退出时立即终止\n"
+                "\t所有被跟踪的进程。",
+        },
+        { .class = "常规选项",
+          .arguments = {
+                { .name = "-v", .separator = ' ', .value = "value" },
+                { .name = "--verbose", .separator = '=', .value = "value" },
+                { .name = NULL, .separator = '\0', .value = NULL } },
+          .handler = handle_option_v,
+          .description = "把调试信息级别设为 *value*。",
+          .detail = "\t整数值越大，输出到标准错误流的调试信息越详细。负值让\n"
+                "\tPRoot 保持安静，仅输出致命错误。",
+        },
+        { .class = "常规选项",
+          .arguments = {
+                { .name = "-V", .separator = '\0', .value = NULL },
+                { .name = "--version", .separator = '\0', .value = NULL },
+                { .name = "--about", .separator = '\0', .value = NULL },
+                { .name = NULL, .separator = '\0', .value = NULL } },
+          .handler = handle_option_V,
+          .description = "打印版本、版权、许可证与联系方式，然后退出。",
           .detail = "",
-	},
+        },
+        { .class = "常规选项",
+          .arguments = {
+                { .name = "-h", .separator = '\0', .value = NULL },
+                { .name = "--help", .separator = '\0', .value = NULL },
+                { .name = "--usage", .separator = '\0', .value = NULL },
+                { .name = NULL, .separator = '\0', .value = NULL } },
+          .handler = handle_option_h,
+          .description = "打印版本与命令行用法，然后退出。",
+          .detail = "",
+        },
+        { .class = "扩展选项",
+          .arguments = {
+                { .name = "-k", .separator = ' ', .value = "string" },
+                { .name = "--kernel-release", .separator = '=', .value = "string" },
+                { .name = NULL, .separator = '\0', .value = NULL } },
+          .handler = handle_option_k,
+          .description = "让当前内核显示为 *string* 指定的内核版本。",
+          .detail = "\t若程序运行在比其 GNU C 库预期更旧的内核上，会报\n"
+                "\t\"FATAL: kernel too old\" 错误。为了能运行这类程序，PRoot 可以\n"
+                "\t模拟 *string* 所指定内核版本中存在、而当前内核缺失的部分\n"
+                "\t特性。",
+        },
+        { .class = "扩展选项",
+          .arguments = {
+                { .name = "-0", .separator = '\0', .value = NULL },
+                { .name = "--root-id", .separator = '\0', .value = NULL },
+                { .name = NULL, .separator = '\0', .value = NULL } },
+          .handler = handle_option_0,
+          .description = "让当前用户显示为 \"root\" 并伪造其特权。",
+          .detail = "\t有些程序若不是以 \"root\" 特权运行就拒绝工作，即使没有技术\n"
+                "\t上的必要，包管理器就是典型。该选项通过伪造用户/组身份，\n"
+                "\t并伪造更改文件属主、把根目录切换到 / 等操作的成功，来\n"
+                "\t绕过这类限制。注意与 fakeroot 相比，该选项的能力相当有限。",
+        },
+        { .class = "扩展选项",
+          .arguments = {
+                { .name = "-i", .separator = ' ', .value = "string" },
+                { .name = "--change-id", .separator = '=', .value = "string" },
+                { .name = NULL, .separator = '\0', .value = NULL } },
+          .handler = handle_option_i,
+          .description = "让当前用户与组显示为 *string*（\"uid:gid\" 格式）。",
+          .detail = "\t该选项让当前用户和组显示为指定的 uid 和 gid；同样，实际属于\n"
+                "\t当前用户和组的文件也显示为属于该 uid 和 gid。注意 -0 选项\n"
+                "\t等价于 -i 0:0。",
+        },
+        { .class = "扩展选项",
+          .arguments = {
+                { .name = "--link2symlink", .separator = '\0', .value = NULL },
+                { .name = "-l", .separator = '\0', .value = NULL },
+                { .name = NULL, .separator = '\0', .value = NULL } },
+          .handler = handle_option_link2symlink,
+          .description = "用符号链接替代硬链接，并伪装成真的硬链接",
+          .detail = "\t当 SELinux 等策略不允许创建硬链接时，用符号链接模拟硬链接。",
+        },
+        { .class = "扩展选项",
+          .arguments = {
+                { .name = "--sysvipc", .separator = '\0', .value = NULL },
+                { .name = NULL, .separator = '\0', .value = NULL } },
+          .handler = handle_option_sysvipc,
+          .description = "在 proot 内处理 System V IPC 系统调用",
+          .detail = "\t在 proot 内部处理 System V IPC 系统调用（shmget、semget、msgget\n"
+                "\t等）。IPC 由 proot 处理，因此启动 2 个 proot 实例会得到\n"
+                "\t2 个不同的 IPC 命名空间。",
+        },
+#if defined(__ANDROID__) || defined(__BIONIC__)
+        { .class = "扩展选项",
+          .arguments = {
+                { .name = "--ashmem-memfd", .separator = '\0', .value = NULL },
+                { .name = NULL, .separator = '\0', .value = NULL } },
+          .handler = handle_option_ashmem_memfd,
+          .description = "通过 ashmem 模拟 memfd_create，并为 ashmem 伪造 fstat.st_size",
+          .detail = "",
+        },
 #endif /* defined(__ANDROID__) || defined(__BIONIC__) */
-        { .class = "Extension options",
+        { .class = "扩展选项",
           .arguments = {
                 { .name = "-H", .separator = '\0', .value = NULL },
                 { .name = NULL, .separator = '\0', .value = NULL } },
           .handler = handle_option_H,
-          .description = "Hide files and directories starting with '.proot.' .",
+          .description = "隐藏以 '.proot.' 开头的文件和目录。",
           .detail = "",
         },
-        { .class = "Extension options",
+        { .class = "扩展选项",
           .arguments = {
                 { .name = "-p", .separator = '\0', .value = NULL },
                 { .name = NULL, .separator = '\0', .value = NULL } },
           .handler = handle_option_p,
-          .description = "Modify bindings to protected ports to use a higher port number.",
+          .description = "改写受保护端口的绑定，改用更大的端口号。",
           .detail = "",
         },
-        { .class = "Extension options",
+        { .class = "扩展选项",
           .arguments = {
                 { .name = "-L", .separator = '\0', .value = NULL },
                 { .name = NULL, .separator = '\0', .value = NULL } },
           .handler = handle_option_L,
-          .description = "Correct the size returned from lstat for symbolic links.",
+          .description = "修正符号链接 lstat 返回的大小。",
           .detail = "",
         },
-	{ .class = "Alias options",
-	  .arguments = {
-		{ .name = "-R", .separator = ' ', .value = "path" },
-		{ .name = NULL, .separator = '\0', .value = NULL } },
-	  .handler = handle_option_R,
-	  .description = "Alias: -r *path* + a couple of recommended -b.",
-	  .detail = "\tPrograms isolated in *path*, a guest rootfs, might still need to\n\
-\taccess information about the host system, as it is illustrated in\n\
-\tthe Examples section of the manual.  These host information\n\
-\tare typically: user/group definition, network setup, run-time\n\
-\tinformation, users' files, ...  On all Linux distributions, they\n\
-\tall lie in a couple of host files and directories that are\n\
-\tautomatically bound by this option:\n\
-\t\n\
+        { .class = "别名选项",
+          .arguments = {
+                { .name = "-R", .separator = ' ', .value = "path" },
+                { .name = NULL, .separator = '\0', .value = NULL } },
+          .handler = handle_option_R,
+          .description = "别名：-r *path* 加上一组推荐的 -b。",
+          .detail = "\t隔离在 *path*（容器根文件系统）里的程序，可能仍需要访问宿主\n"
+                "\t系统的信息，手册的示例部分有说明。这些宿主信息通常是：\n"
+                "\t用户/组定义、网络配置、运行时信息、用户文件等。在所有\n"
+                "\tLinux 发行版上，它们都位于少数几个宿主文件和目录中，该\n"
+                "\t选项会自动绑定它们：\n"
+                "\t\n\
 \t    * /etc/host.conf\n\
 \t    * /etc/hosts\n\
 \t    * /etc/hosts.equiv\n\
@@ -320,18 +298,17 @@ Copyright (C) 2015 STMicroelectronics, licensed under GPL v2 or later.",
 \t    * /run/\n\
 \t    * /var/run/dbus/system_bus_socket\n\
 \t    * $HOME",
-	},
-	{ .class = "Alias options",
-	  .arguments = {
-		{ .name = "-S", .separator = ' ', .value = "path" },
-		{ .name = NULL, .separator = '\0', .value = NULL } },
-	  .handler = handle_option_S,
-	  .description = "Alias: -0 -r *path* + a couple of recommended -b.",
-	  .detail = "\tThis option is useful to safely create and install packages into\n\
-\tthe guest rootfs.  It is similar to the -R option expect it\n\
-\tenables the -0 option and binds only the following minimal set\n\
-\tof paths to avoid unexpected changes on host files:\n\
-\t\n\
+        },
+        { .class = "别名选项",
+          .arguments = {
+                { .name = "-S", .separator = ' ', .value = "path" },
+                { .name = NULL, .separator = '\0', .value = NULL } },
+          .handler = handle_option_S,
+          .description = "别名：-0 -r *path* 加上一组推荐的 -b。",
+          .detail = "\t该选项适合安全地创建容器根文件系统并向其中安装软件包。\n"
+                "\t它与 -R 选项类似，但额外启用 -0 选项，且只绑定下面这份\n"
+                "\t最小集合，以避免意外改动宿主文件：\n"
+                "\t\n\
 \t    * /etc/host.conf\n\
 \t    * /etc/hosts\n\
 \t    * /etc/nsswitch.conf\n\
@@ -342,9 +319,9 @@ Copyright (C) 2015 STMicroelectronics, licensed under GPL v2 or later.",
 \t    * /tmp/\n\
 \t    * /run/shm\n\
 \t    * $HOME",
-	},
-	END_OF_OPTIONS,
-	},
+        },
+        END_OF_OPTIONS,
+        },
 };
 
 #endif /* PROOT_CLI_H */

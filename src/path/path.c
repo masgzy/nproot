@@ -404,7 +404,7 @@ int translate_path(Tracee *tracee, char result[PATH_MAX], int dir_fd,
 			return status;
 	}
 
-	VERBOSE(tracee, 2, "vpid %" PRIu64 ": translate(\"%s\" + \"%s\")",
+	VERBOSE(tracee, 2, "vpid %" PRIu64 ": 路径转换（\"%s\" + \"%s\"）",
 		tracee != NULL ? tracee->vpid : 0, result, user_path);
 
 	status = notify_extensions(tracee, GUEST_PATH, (intptr_t) result, (intptr_t) user_path);

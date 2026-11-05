@@ -1,6 +1,6 @@
 DIR    = $(dir $(abspath $(firstword $(MAKEFILE_LIST))))
 ROOTFS = $(DIR)/rootfs
-PROOT  = $(DIR)/../src/proot
+PROOT  = $(DIR)/../src/nproot
 CC     = gcc
 PROOT_RAW = $(PROOT)
 
@@ -12,6 +12,10 @@ TMP_DIR := $(or $(realpath $(DIR)),$(error can't resolve $(DIR)))/tmp
 $(shell mkdir -p $(TMP_DIR))
 export TMPDIR = $(TMP_DIR)
 export PROOT_TMP_DIR = $(TMP_DIR)
+
+# The suite exercises the ptrace backend specifically; the proto
+# (LD_PRELOAD) backend has its own suite in proto/run-tests.sh.
+export NPROOT_BACKEND = ptrace
 
 # gdb would otherwise compile its Python modules in the system directory
 # they lie in, when the suite runs as root.
@@ -53,6 +57,10 @@ check-test-5bed7141.c: test-5bed7141
 
 # The first run renames a directory of the guest rootfs, the second one
 # a directory of the host.
+# false(1) exits 1 by design, so invert the expectation.
+check-false.c: $(ROOTFS)/bin/false
+	$(call check_c,$*,! $(PROOT) -b /proc -r $(ROOTFS) /bin/false)
+
 check-test-5bed7143.c: test-5bed7143
 	$(call check_c,$<,env TMPDIR=/tmp $(PROOT) -r $(ROOTFS) -b . ./$<)
 	$(call check_c,$<,$(PROOT) ./$<)

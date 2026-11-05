@@ -15,6 +15,10 @@
 #include "tracee/seccomp.h"
 #include "syscall/chain.h"
 #include "syscall/syscall.h" /* set_sysarg_data,  */
+#include <stdlib.h>  /* getenv(3), */
+#include <string.h>  /* strcmp(3), memset(3), */
+#include <unistd.h>  /* read(2), write(2), close(2), */
+
 
 enum AshmemMemfdChainState {
 	CS_IDLE,

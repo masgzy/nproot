@@ -7,6 +7,12 @@
 
 #include <sys/errno.h> /* E* */
 #include <sys/msg.h> /* IPC_PRIVATE */
+/* musl's <sys/msg.h> doesn't expose MSG_COPY; the flag is defined
+ * by the kernel's linux/msg.h and works through msgrcv(2) anyway. */
+#ifndef MSG_COPY
+#define MSG_COPY 040000
+#endif
+
 #include <syscall.h> /* syscall() */
 #include <string.h> /* memset */
 #include <time.h> /* time */

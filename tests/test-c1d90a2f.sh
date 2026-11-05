@@ -28,7 +28,7 @@ ${PROOT} -b /proc -r ${ROOTFS} \
     -b /proc/self/fd/2:/dev/stderr \
     /bin/true 2> ${ERR}
 
-if grep -q 'sanitizing the guest path (binding) "/dev/std' ${ERR}; then
+if grep -q '解析绑定的容器路径 "/dev/std' ${ERR}; then
     rm -f ${ERR}
     exit 1
 fi

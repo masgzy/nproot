@@ -28,4 +28,4 @@ set -e
 
 rm -rf ${DIR}
 
-echo "${OUTPUT}" | grep "^proot info: qemu = ${DIR}/link$"
+echo "${OUTPUT}" | grep "^nproot 信息: qemu = ${DIR}/link$"

@@ -21,7 +21,7 @@ ${COMMAND} > ${TMP1}
 
 ${PROOT} ${COMMAND} > ${TMP4}
 ! grep -v 'process' ${TMP4} > ${TMP3}
-! grep -v '^proot warning: ' ${TMP3} > ${TMP4}
+! grep -v '^nproot 警告: ' ${TMP3} > ${TMP4}
 
 cmp ${TMP2} ${TMP4}
 
