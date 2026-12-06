@@ -158,6 +158,19 @@ jobs:
           test -z "$(TMPDIR=/data/data/com.termux/files/usr/tmp src/nproot -r /tmp/ufs/ubuntu /bin/sh -c 'echo $TMPDIR')"
           test "$(NPROOT_KEEP_ENV=1 PATH=/opt/host-only src/nproot -r /tmp/ufs/ubuntu /bin/sh -c 'echo $PATH')" = /opt/host-only
 
+      - name: proto e2e suite (run-tests.sh, both rootfs)
+        # The full proto suite incl. the DNS/whoami regressions: t14
+        # (whoami/id served from the guest /etc/passwd), t15 (hosts +
+        # real DNS through the guest resolv.conf -- the apt/apk
+        # symptom) and t16 (apk update / apt-get update end-to-end).
+        # Network-dependent tests skip cleanly on egress-less hosts.
+        run: |
+          set -eux
+          echo "nameserver 8.8.8.8" | sudo tee /tmp/ufs/alpine/etc/resolv.conf
+          echo "nameserver 8.8.8.8" | sudo tee /tmp/ufs/ubuntu/etc/resolv.conf
+          ROOTFS=/tmp/ufs/alpine ./proto/run-tests.sh
+          ROOTFS=/tmp/ufs/ubuntu ./proto/run-tests.sh
+
       - name: musl guest through the embedded musl shim
         run: |
           set -eux

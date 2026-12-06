@@ -53,6 +53,10 @@ guest() {       # run a command inside the rootfs via the prototype
         "$LITE" -r "$ROOTFS" -- "$@"
 }
 
+guest_root() {   # same, with the fake-root identity (-0 semantics)
+        NPROOT_FAKEID0=1 "$LITE" -r "$ROOTFS" -- "$@"
+}
+
 expect_file_content() { # expect_file_content <host-file> <guest-cmd...>
         local got want hostfile="$1"
         shift
@@ -458,6 +462,123 @@ if [ -x "$PTRACE_NPROOT" ]; then
         fi
 else
         report SKIP t13-keep-env "build src/nproot first"
+fi
+
+# --- t14 NSS: whoami / id served from the guest rootfs ----------------
+# The libc-internal opens of /etc/passwd and /etc/group never cross
+# the PLT (glibc's nss_files lives inside libc.so since 2.34, musl's
+# __getpw_a calls its own fopen), so on a host without those files --
+# Android -- whoami printed "unknown uid 0" while `cat /etc/passwd`
+# showed the guest copy just fine.  The NSS hooks parse the GUEST
+# files; these tests run the real thing under the fake-root identity
+# (-0, what pd sh uses and what Android defaults to).
+if [ -f "$ROOTFS/etc/passwd" ] && grep -q '^root:' "$ROOTFS/etc/passwd"; then
+        out=$(guest_root /usr/bin/whoami 2>/dev/null)
+        if [ "$out" = "root" ]; then
+                report PASS t14-whoami "whoami prints root (guest /etc/passwd)"
+        else
+                report FAIL t14-whoami "got '$out'"
+        fi
+        out=$(guest_root /usr/bin/id 2>/dev/null)
+        case "$out" in
+        "uid=0(root) gid=0(root)"*)
+                report PASS t14-id-names "id resolves user and group names"
+                ;;
+        *)
+                report FAIL t14-id-names "got '$out'"
+                ;;
+        esac
+else
+        report SKIP t14-whoami "rootfs has no root passwd entry"
+fi
+
+# --- t15 resolver: getaddrinfo served from the guest rootfs ----------
+# Same internal-opens problem on the network side: with no host
+# /etc/resolv.conf (Android) glibc fell back to 127.0.0.1 and musl
+# configured zero nameservers, so apt/apk died with DNS errors while
+# nslookup (which parses resolv.conf itself, through the hooked fopen)
+# kept working.  The resolver hooks parse the GUEST copies.  Part 1 is
+# network-independent: a host entry added to the guest /etc/hosts must
+# resolve while the same name in the host's hosts file must not.
+if [ -f "$ROOTFS/etc/hosts" ]; then
+        t15name="t15-guest-only-host"
+        cp "$ROOTFS/etc/hosts" "$ROOTFS/etc/hosts.nproot-t15"
+        echo "192.0.2.77 $t15name" >> "$ROOTFS/etc/hosts"
+        out=$(guest /usr/bin/getent hosts "$t15name" 2>/dev/null)
+        if printf '%s' "$out" | grep -q '192\.0\.2\.77'; then
+                report PASS t15-hosts-file "guest /etc/hosts entry resolves"
+        else
+                report FAIL t15-hosts-file "got '$out'"
+        fi
+        mv "$ROOTFS/etc/hosts.nproot-t15" "$ROOTFS/etc/hosts"
+else
+        report SKIP t15-hosts-file "rootfs has no /etc/hosts"
+fi
+
+# --- t15b resolver: real DNS through the guest resolv.conf ------------
+# Queries the real DNS through the GUEST /etc/resolv.conf (8.8.8.8, the
+# proot-distro default) -- the path apk/apt use.  Skips cleanly when
+# the environment has no egress (the host cannot resolve either).
+if [ -f "$ROOTFS/etc/resolv.conf" ] && \
+   grep -q '^nameserver' "$ROOTFS/etc/resolv.conf"; then
+        if getent hosts dl-cdn.alpinelinux.org >/dev/null 2>&1; then
+                out=$(guest /usr/bin/getent hosts dl-cdn.alpinelinux.org 2>/dev/null)
+                if printf '%s' "$out" | grep -Eq '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+|[0-9a-f]*:[0-9a-f]*:'; then
+                        report PASS t15-dns "getaddrinfo resolves via guest resolv.conf"
+                else
+                        report FAIL t15-dns "got '$out'"
+                fi
+        else
+                report SKIP t15-dns "no network egress on this host"
+        fi
+else
+        report SKIP t15-dns "rootfs has no resolv.conf with nameservers"
+fi
+
+# --- t16 package managers: apk update / apt-get update ----------------
+# The user-visible symptom this whole resolver work fixes.  apk/apt
+# speak getaddrinfo (never their own resolv.conf parsing), so they were
+# the canaries.  Network-dependent like t15b; apk's exit status is the
+# assertion (its "OK: N distinct packages" line prints on stdout).
+if [ -x "$ROOTFS/sbin/apk" ] || [ -x "$ROOTFS/usr/bin/apk" ] || \
+   [ -x "$ROOTFS/bin/apk" ]; then
+        if getent hosts dl-cdn.alpinelinux.org >/dev/null 2>&1; then
+                out=$(guest /sbin/apk update 2>/dev/null || \
+                       guest /usr/bin/apk update 2>/dev/null || \
+                       guest /bin/apk update 2>/dev/null)
+                st=$?
+                if [ "$st" -eq 0 ] && printf '%s' "$out" | grep -q '^OK:'; then
+                        report PASS t16-apk-update "apk update fetches the indexes"
+                elif printf '%s' "$out" | grep -qi 'DNS'; then
+                        report FAIL t16-apk-update "DNS failure: $out"
+                else
+                        report FAIL t16-apk-update "apk update rc=$st: $out"
+                fi
+        else
+                report SKIP t16-apk-update "no network egress on this host"
+        fi
+else
+        report SKIP t16-apk-update "rootfs has no apk"
+fi
+if [ -x "$ROOTFS/usr/bin/apt-get" ]; then
+        if getent hosts archive.ubuntu.com >/dev/null 2>&1; then
+                # ubuntu-base carries no gpg, so the InRelease signature
+                # cannot be verified; --allow-insecure-repositories keeps
+                # the download itself the assertion
+                out=$(guest /usr/bin/apt-get -o Acquire::AllowInsecureRepositories=true \
+                        update 2>&1)
+                if printf '%s' "$out" | grep -q '^Fetched'; then
+                        report PASS t16-apt-update "apt-get update fetches the indexes"
+                elif printf '%s' "$out" | grep -qi 'temporary failure\|DNS'; then
+                        report FAIL t16-apt-update "DNS failure in apt"
+                else
+                        report FAIL t16-apt-update "apt-get update failed: $(printf '%s' "$out" | tail -1)"
+                fi
+        else
+                report SKIP t16-apt-update "no network egress on this host"
+        fi
+else
+        report SKIP t16-apt-update "rootfs has no apt-get"
 fi
 
 echo "----------------------------------------"

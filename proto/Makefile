@@ -12,7 +12,11 @@
 # See README.md for design notes and measured results.
 
 CC      ?= cc
-CFLAGS  ?= -O2 -Wall -Wextra
+# -std=gnu17: gcc >= 14 defaults to C23, whose headers redirect
+# strtol()/strtoul() to __isoc23_strtol/__isoc23_strtoul (GLIBC_2.38);
+# a shim carrying those references cannot load in an Ubuntu 22.04 /
+# Debian 12 guest.  gnu17 keeps the shim loadable on old glibcs.
+CFLAGS  ?= -O2 -Wall -Wextra -std=gnu17
 MUSL_CC ?= musl-gcc
 ZIG     ?= zig
 # Same-zip assertion: the shim must carry the same version string as
