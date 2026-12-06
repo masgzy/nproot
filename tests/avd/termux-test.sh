@@ -129,6 +129,35 @@ echo "DIRECT_RC=$?"
 set -e
 
 echo
+echo "=== [4a/5] whoami + DNS + apt update (the NSS/resolver regressions) ==="
+# The libc-internal opens of /etc/passwd + /etc/resolv.conf bypass
+# the shim's PLT hooks, so on this real Android host (no /etc/passwd,
+# no /etc/resolv.conf) whoami used to print "unknown uid 0" and
+# apt/apk died with DNS errors.  Both must now work end-to-end inside
+# the Debian container, exactly like on the user's devices.
+set +e
+pdi18n login debian -- /bin/bash -lc 'echo WHOAMI=$(whoami); test "$(whoami)" = root || echo WHOAMI-FAIL; \
+        echo ID="$(id)"; \
+        echo RESOLVED=$(getent hosts deb.debian.org | head -1); \
+        test -n "$(getent hosts deb.debian.org)" || echo DNS-FAIL; \
+        timeout 300 apt-get -o Acquire::AllowInsecureRepositories=true -o Dir::Etc::sourcelist=/dev/null update 2>&1 | tail -1 || true'
+echo "NSS_RC=$?"
+set -e
+
+echo
+echo "=== [4b/5] Alpine guest: whoami + apk update (musl, the user symptom) ==="
+set +e
+if pdi18n install alpine >/dev/null 2>&1; then
+        pdi18n login alpine -- /bin/sh -lc 'echo WHOAMI=$(whoami); test "$(whoami)" = root || echo WHOAMI-FAIL; \
+                echo ID="$(id)"; \
+                timeout 300 apk update 2>&1 | tail -2'
+        echo "APK_RC=$?"
+else
+        echo "ALPINE-INSTALL-SKIPPED (network)"
+fi
+set -e
+
+echo
 echo "=== [4/5] scripted probe (python exec chain; informational on x86_64) ==="
 # The python chain dies on this AVD's filter (bionic fork(57)-class
 # blocks bite CPython's spawn path); strace names the killer.  On the

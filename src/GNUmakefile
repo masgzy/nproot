@@ -269,7 +269,12 @@ cli/%-licenses.o: licenses cli/cli.o
 # runtime.  Without embedding, the shim is looked up next to the
 # binary (<dir>/preload/) or via $NPROOT_SHIM.
 
-SHIM_CFLAGS = -fPIC -shared -O2 -Wall
+# -std=gnu17: gcc >= 14 defaults to C23, whose headers redirect
+# strtol()/strtoul() to __isoc23_strtol/__isoc23_strtoul (GLIBC_2.38).
+# A shim carrying those versioned references cannot load in a Debian
+# 12 / Ubuntu 22.04 guest (glibc 2.36/2.35); gnu17 keeps the shim
+# loadable back to glibc 2.17 guests.
+SHIM_CFLAGS = -std=gnu17 -fPIC -shared -O2 -Wall
 # The glibc shim additionally patches the guest libc's clone3 into an
 # ENOSYS stub (see proto/preload/nproot_preload.c, "third line of
 # defense"); the musl shim must not, so the define is per-target.
