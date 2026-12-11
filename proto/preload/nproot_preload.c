@@ -6237,6 +6237,11 @@ int execvp(const char *file, char *const argv[])
         if (file != NULL && file[0] == '/')
                 return do_execve(file, argv, environ);
 
+        /* a slash means a (relative) path, not a PATH search name --
+         * musl and glibc agree; apk execs its triggers this way */
+        if (file != NULL && strchr(file, '/') != NULL)
+                return do_execve(file, argv, environ);
+
         /* search the guest PATH ourselves; fall back to common dirs */
         p = getenv("PATH");
         if (p != NULL) {
@@ -6383,43 +6388,228 @@ pid_t fork(void)
         return rc;
 }
 
-/* Route a spawned exec the way do_execve would: musl's spawn child
- * execs through an internal (non-PLT) execve, so the GUEST path would
- * otherwise reach the kernel untranslated -- apk runs its busybox
- * triggers through posix_spawnp, and the raw path only exists under
- * the rootfs, hence the trigger's exit 127.  Returns:
- *   0 -> spawn g_loader with *out_argv, caller's env unchanged
- *   1 -> spawn (*out_argv)[0] with *out_env (ptrace compat reroute)
- *  -1 -> keep the native spawn (scripts, non-ELF: as before). */
-static int spawn_route_argv(const char *path, char *const argv[],
-                            char *const envp[], char ***out_argv,
-                            char ***out_env)
-{
-        char pbuf[PATH_MAX], interp[PATH_MAX];
-        const char *prog;
-        int is_elf, dyn;
+/* ------------------------------------------------------------------ */
+/* posix_spawn / posix_spawnp, fork-based.                              */
+/*                                                                     */
+/* The libc spawn runs clone3(CLONE_VM|CLONE_VFORK) in its child --    */
+/* exactly the syscall this shim must neutralize on Android (the host  */
+/* seccomp policy kills it with SIGSYS; the launcher's compat patch    */
+/* turns the guest-libc clone3 call sites into a raw -ENOSYS return,   */
+/* which also bypasses glibc's "-1 plus errno" fallback protocol).     */
+/* Either way real_posix_spawn fails with ENOSYS before the child      */
+/* ever execs -- apk runs its busybox triggers through posix_spawnp,   */
+/* hence the trigger's exit 127.                                       */
+/*                                                                     */
+/* So implement the spawn here: fork (a plain fork works under the     */
+/* shim), apply the file actions and the portable attribute subset in  */
+/* the child, then execve through the hooks above -- the loader route, */
+/* the native route and the ptrace compat reroute for static ELFs all  */
+/* apply unchanged.  A CLOEXEC pipe makes the parent return only once  */
+/* the child has exec'd (or failed with the real errno).               */
+/* ------------------------------------------------------------------ */
+#define NP_SPAWN_RESETIDS   0x01
+#define NP_SPAWN_SETPGROUP  0x02
+#define NP_SPAWN_SETSIGDEF  0x04
+#define NP_SPAWN_SETSIGMASK 0x08
 
-        if (path == NULL || argv == NULL || argv[0] == NULL)
-                return -1;
-        if (path[0] == '/')
-                reroot_guest_abs(pbuf, sizeof(pbuf), path);
-        else
-                snprintf(pbuf, sizeof(pbuf), "%s", path);
-        resolve_guest_links(pbuf, sizeof(pbuf));
-        prog = pbuf;
-        dyn = elf_interp(prog, interp, sizeof(interp), &is_elf);
-        dbg("spawn hook: %s is_elf=%d dyn=%d", prog, is_elf, dyn);
-        if (is_elf && dyn) {
-                *out_argv = build_loader_argv(prog, argv);
-                if (*out_argv == NULL)
-                        return -1;
-                return 0;       /* the loader, env as given */
+#ifdef __GLIBC__
+/* glibc librt/spawn_int.h layout, stable since 2.28 */
+struct np_action {
+        int tag;                        /* 0 close, 1 dup2, 2 open */
+        union {
+                struct { int fd; } a_close;
+                struct { int fd, newfd; } a_dup2;
+                struct { int fd; const char *path; int oflag;
+                         mode_t mode; } a_open;
+        } u;
+};
+struct np_file_actions {
+        int allocated;
+        int used;
+        struct np_action *actions;
+        int pad[16];
+};
+struct np_attr {
+        short flags;
+        pid_t pgrp;
+        sigset_t sigdef;
+        sigset_t sigmask;
+        int pad[32];
+};
+#else
+/* musl process/posix_spawn.c layout */
+struct np_fdop {
+        struct np_fdop *next, *prev;
+        int cmd, fd, srcfd, oflag, mode;
+        char *path;
+};
+struct np_file_actions {
+        int pad0[2];
+        struct np_fdop *actions;        /* head; applied tail-first */
+        int pad[16];
+};
+struct np_attr {
+        int flags;
+        pid_t pgrp;
+        sigset_t sigdef;
+        sigset_t sigmask;
+        int pad[32];
+};
+#endif
+
+/* keep the outcome pipe out of the spawned program's fd table: an
+ * action touching it re-dups it first (musl's own trick) */
+static int np_protect(int p, int fd)
+{
+        int n;
+
+        if (fd != p)
+                return p;
+        n = fcntl(p, F_DUPFD, 3);
+        if (n < 0)
+                return p;
+        close(p);
+        return n;
+}
+
+/* child-side: apply attributes, file actions, then exec.  Only
+ * async-signal-safe calls until the execve.  Never returns. */
+static void np_spawn_child(int p, const posix_spawn_file_actions_t *acts,
+                           const posix_spawnattr_t *attr, int use_path,
+                           const char *path, char *const argv[],
+                           char *const envp[])
+{
+        const struct np_attr *at = (const struct np_attr *)attr;
+        int ec, sig;
+
+        if (attr != NULL && (at->flags & NP_SPAWN_SETPGROUP) != 0)
+                setpgid(0, at->pgrp);
+        if (attr != NULL && (at->flags & NP_SPAWN_RESETIDS) != 0) {
+                setgid(getgid());
+                setuid(getuid());
         }
-        if (is_elf && !dyn &&
-            build_ptrace_spawn(getenv("NPROOT_SELF"), out_argv, out_env,
-                               path, argv, envp) == 0)
-                return 1;       /* nproot self, cleaned env */
-        return -1;             /* script or unknown: native, as before */
+        if (attr != NULL && (at->flags & NP_SPAWN_SETSIGDEF) != 0) {
+                for (sig = 1; sig <= 64; sig++)
+                        if (sigismember(&at->sigdef, sig) > 0)
+                                signal(sig, SIG_DFL);
+        }
+        if (attr != NULL && (at->flags & NP_SPAWN_SETSIGMASK) != 0)
+                sigprocmask(SIG_SETMASK, &at->sigmask, NULL);
+
+        if (acts != NULL) {
+#ifdef __GLIBC__
+                const struct np_file_actions *fa =
+                        (const struct np_file_actions *)acts;
+                int i;
+
+                for (i = 0; i < fa->used && i < fa->allocated; i++) {
+                        const struct np_action *a = &fa->actions[i];
+
+                        if (a->tag == 0) {
+                                p = np_protect(p, a->u.a_close.fd);
+                                close(a->u.a_close.fd);
+                        } else if (a->tag == 1) {
+                                p = np_protect(p, a->u.a_dup2.fd);
+                                p = np_protect(p, a->u.a_dup2.newfd);
+                                if (dup2(a->u.a_dup2.fd,
+                                         a->u.a_dup2.newfd) < 0)
+                                        goto fail;
+                        } else if (a->tag == 2) {
+                                p = np_protect(p, a->u.a_open.fd);
+                                if (open(a->u.a_open.path, a->u.a_open.oflag,
+                                         a->u.a_open.mode) < 0)
+                                        goto fail;
+                        }
+                }
+#else
+                const struct np_file_actions *fa =
+                        (const struct np_file_actions *)acts;
+                struct np_fdop *op;
+
+                if (fa->actions != NULL) {
+                        for (op = fa->actions; op->next != NULL;
+                             op = op->next)
+                                ;
+                        for (; op != NULL; op = op->prev) {
+                                switch (op->cmd) {
+                                case 1:         /* close */
+                                        p = np_protect(p, op->fd);
+                                        close(op->fd);
+                                        break;
+                                case 2:         /* dup2 */
+                                        p = np_protect(p, op->srcfd);
+                                        p = np_protect(p, op->fd);
+                                        if (dup2(op->srcfd, op->fd) < 0)
+                                                goto fail;
+                                        break;
+                                case 3:         /* open */
+                                        p = np_protect(p, op->fd);
+                                        if (open(op->path, op->oflag,
+                                                 op->mode) < 0)
+                                                goto fail;
+                                        break;
+                                case 4:         /* chdir */
+                                        chdir(op->path);
+                                        break;
+                                case 5:         /* fchdir */
+                                        fchdir(op->fd);
+                                        break;
+                                default:
+                                        break;
+                                }
+                        }
+                }
+#endif
+        }
+
+        if (use_path)
+                execvp(path, argv);
+        else
+                execve(path, argv,
+                       envp != NULL ? envp : environ);
+
+fail:
+        ec = errno;
+        write(p, &ec, sizeof(ec));
+        _exit(127);
+}
+
+static int np_do_spawn(pid_t *pid, const char *path,
+                       const posix_spawn_file_actions_t *acts,
+                       const posix_spawnattr_t *attr, char *const argv[],
+                       char *const envp[], int use_path)
+{
+        int pfd[2], ec;
+        pid_t c;
+
+        if (path == NULL || argv == NULL)
+                return EINVAL;
+        if (pipe2(pfd, O_CLOEXEC) < 0)
+                return EAGAIN;
+        c = fork();
+        if (c < 0) {
+                ec = errno;
+                close(pfd[0]);
+                close(pfd[1]);
+                return ec;
+        }
+        if (c == 0) {
+                close(pfd[0]);
+                np_spawn_child(pfd[1], acts, attr, use_path, path, argv,
+                               envp);
+        }
+        close(pfd[1]);
+        ec = 0;
+        if (read(pfd[0], &ec, sizeof(ec)) > 0) {
+                /* the child's exec failed: reap it, report the errno */
+                close(pfd[0]);
+                waitpid(c, NULL, 0);
+                return ec;
+        }
+        close(pfd[0]);
+        if (pid != NULL)
+                *pid = c;
+        return 0;
 }
 
 int posix_spawn(pid_t *pid, const char *path,
@@ -6427,23 +6617,12 @@ int posix_spawn(pid_t *pid, const char *path,
                 const posix_spawnattr_t *attr,
                 char *const argv[], char *const envp[])
 {
-        char **sargv = NULL, **senv = NULL;
-        int rc, route;
+        int rc;
 
         init_real_all_once();
         if (g_debug)
                 dbg("process window enter: posix_spawn %s", path);
-        route = spawn_route_argv(path, argv, envp, &sargv, &senv);
-        if (route == 0)
-                rc = real_posix_spawn(pid, g_loader, acts, attr,
-                                      sargv, envp);
-        else if (route == 1)
-                rc = real_posix_spawn(pid, sargv[0], acts, attr,
-                                      sargv, senv);
-        else
-                rc = real_posix_spawn(pid, path, acts, attr, argv, envp);
-        free(sargv);    /* the child copied them by now */
-        free(senv);
+        rc = np_do_spawn(pid, path, acts, attr, argv, envp, 0);
         nproot_unblock_sigsys();
         if (g_debug)
                 dbg("process window exit: posix_spawn rc=%d", rc);
@@ -6455,54 +6634,12 @@ int posix_spawnp(pid_t *pid, const char *file,
                  const posix_spawnattr_t *attr,
                  char *const argv[], char *const envp[])
 {
-        char buf[PATH_MAX];
-        int rc, found = 0;
+        int rc;
 
         init_real_all_once();
         if (g_debug)
                 dbg("process window enter: posix_spawnp %s", file);
-        if (file != NULL &&
-            (file[0] == '/' || strchr(file, '/') != NULL)) {
-                /* absolute, or relative-with-slash (musl's spawnp
-                 * execve's it against the cwd, no PATH search) */
-                rc = posix_spawn(pid, file, acts, attr, argv, envp);
-                nproot_unblock_sigsys();
-                if (g_debug)
-                        dbg("process window exit: posix_spawnp rc=%d", rc);
-                return rc;
-        }
-        /* search the guest PATH ourselves, like the execvp hook */
-        if (file != NULL) {
-                const char *p = getenv("PATH");
-
-                if (p != NULL) {
-                        char pathbuf[PATH_MAX];
-                        char *save = NULL;
-
-                        snprintf(pathbuf, sizeof(pathbuf), "%s", p);
-                        for (char *dir = strtok_r(pathbuf, ":", &save);
-                             dir != NULL;
-                             dir = strtok_r(NULL, ":", &save)) {
-                                if (dir[0] != '/')
-                                        continue;
-                                snprintf(buf, sizeof(buf), "%s/%s",
-                                         dir, file);
-                                if (access(buf, X_OK) == 0) {
-                                        found = 1;
-                                        break;
-                                }
-                        }
-                }
-                if (found) {
-                        rc = posix_spawn(pid, buf, acts, attr, argv, envp);
-                        nproot_unblock_sigsys();
-                        if (g_debug)
-                                dbg("process window exit: posix_spawnp rc=%d",
-                                    rc);
-                        return rc;
-                }
-        }
-        rc = real_posix_spawnp(pid, file, acts, attr, argv, envp);
+        rc = np_do_spawn(pid, file, acts, attr, argv, envp, 1);
         nproot_unblock_sigsys();
         if (g_debug)
                 dbg("process window exit: posix_spawnp rc=%d", rc);
