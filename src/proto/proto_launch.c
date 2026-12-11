@@ -640,60 +640,7 @@ static char *find_shim(const Tracee *tracee, bool wants_musl)
  *---------------------------------------------------------------------
  */
 
-/* Is @path (a host-side file) an ELF without a PT_INTERP, i.e. a
- * static executable the LD_PRELOAD translation cannot ride along
- * with?  -1 = not an ELF, 0 = dynamic, 1 = static. */
-static void resolve_guest_path(char *buf, size_t sz, const char *root);
-
-static int elf_is_static(const char *path)
-{
-        unsigned char hdr[64];
-        uint64_t phoff;
-        uint16_t phentsize, phnum;
-        int fd, i;
-
-        fd = open(path, O_RDONLY | O_CLOEXEC);
-        if (fd < 0 || read(fd, hdr, sizeof(hdr)) != (ssize_t)sizeof(hdr))
-                { if (fd >= 0) close(fd); return -1; }
-        close(fd);
-        if (memcmp(hdr, ELFMAG, SELFMAG) != 0)
-                return -1;
-        if (hdr[EI_CLASS] != ELFCLASS64)
-                return -1;
-        {
-                Elf64_Ehdr *eh = (Elf64_Ehdr *)hdr;
-
-                if (eh->e_type != ET_EXEC && eh->e_type != ET_DYN)
-                        return -1;
-                phoff = eh->e_phoff;
-                phentsize = eh->e_phentsize;
-                phnum = eh->e_phnum;
-        }
-        if (phentsize < (uint16_t)sizeof(Elf64_Phdr))
-                return -1;
-        for (i = 0; i < phnum && i < 64; i++) {
-                unsigned char ph[56];
-                Elf64_Phdr *p = (Elf64_Phdr *)ph;
-
-                fd = open(path, O_RDONLY | O_CLOEXEC);
-                if (fd < 0)
-                        return -1;
-                if (lseek(fd, (off_t)(phoff + (uint64_t)i * phentsize),
-                          SEEK_SET) < 0 ||
-                    read(fd, ph, sizeof(Elf64_Phdr)) !=
-                            (ssize_t)sizeof(Elf64_Phdr)) {
-                        close(fd);
-                        return -1;
-                }
-                close(fd);
-                if (p->p_type == PT_INTERP)
-                        return 0;
-        }
-        return 1;
-}
-
-const char *proto_infeasible_reason(const Tracee *tracee,
-                                    char *const argv[])
+const char *proto_infeasible_reason(const Tracee *tracee)
 {
         struct utsname un;
         const char **candidates;
@@ -757,57 +704,6 @@ const char *proto_infeasible_reason(const Tracee *tracee,
                          " 或附带 preload/libnproot-musl.so）"
                        : "没有可用的注入 shim（设置 NPROOT_SHIM 或附带"
                          " preload/libnproot.so）";
-
-        /* Compatibility layer: when the INITIAL guest program is a
-         * static ELF there is no loader to preload the shim into
-         * (apk's busybox triggers, static Go entrypoints).  The CLI
-         * then falls back to the ptrace backend for the whole
-         * session; mid-session static execs are rerouted per-exec by
-         * the shim (exec_ptrace_reroute). */
-        if (argv != NULL && argv[0] != NULL) {
-                static const char *bindirs[] =
-                        { "/bin/", "/usr/bin/", "/sbin/", "/usr/sbin/",
-                          NULL };
-                char progbuf[PATH_MAX];
-                int i;
-
-                if (argv[0][0] == '/') {
-                        snprintf(progbuf, sizeof(progbuf), "%s%s", root,
-                                 argv[0]);
-                } else if (strchr(argv[0], '/') != NULL) {
-                        /* a relative path (apk execs its triggers this
-                         * way; per execvp semantics no PATH search):
-                         * resolve it against the guest cwd, which the
-                         * launcher's own cwd mirrors when it is inside
-                         * the rootfs, and "/" otherwise */
-                        char cwd[PATH_MAX];
-
-                        progbuf[0] = '\0';
-                        if (getcwd(cwd, sizeof(cwd)) != NULL) {
-                                if (strncmp(cwd, root, strlen(root)) == 0)
-                                        snprintf(progbuf, sizeof(progbuf),
-                                                 "%s/%s", cwd, argv[0]);
-                                else
-                                        snprintf(progbuf, sizeof(progbuf),
-                                                 "%s/%s", root, argv[0]);
-                        }
-                } else {
-                        progbuf[0] = '\0';
-                        for (i = 0; bindirs[i] != NULL; i++) {
-                                snprintf(progbuf, sizeof(progbuf), "%s%s%s",
-                                         root, bindirs[i], argv[0]);
-                                if (access(progbuf, X_OK) == 0)
-                                        break;
-                                progbuf[0] = '\0';
-                        }
-                }
-                if (progbuf[0] != '\0') {
-                        resolve_guest_path(progbuf, sizeof(progbuf), root);
-                        if (elf_is_static(progbuf) == 1)
-                                return "初始程序是静态 ELF"
-                                       "（无动态加载器可注入）";
-                }
-        }
 
         return NULL;
 }
