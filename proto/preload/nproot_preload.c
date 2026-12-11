@@ -5897,11 +5897,10 @@ static int resolve_shebang(const char *prog, char *interp, size_t isz,
         return 1;
 }
 
-static int exec_loader_route(const char *prog, char *const argv[],
-                             char *const envp[])
+static char **build_loader_argv(const char *prog, char *const argv[])
 {
         char **navv;
-        int argc, i, saved;
+        int argc, i;
         int n = 0;
         int use_argv0;
         const char *applet = NULL;
@@ -5909,10 +5908,8 @@ static int exec_loader_route(const char *prog, char *const argv[],
         for (argc = 0; argv[argc] != NULL; argc++)
                 ;
         navv = malloc(sizeof(char *) * (size_t)(argc + 5));
-        if (navv == NULL) {
-                errno = ENOMEM;
-                return -1;
-        }
+        if (navv == NULL)
+                return NULL;
         navv[n++] = (char *)g_loader;
 
         use_argv0 = (strstr(g_loader, "ld-linux") != NULL && argv[0] != NULL);
@@ -5933,7 +5930,19 @@ static int exec_loader_route(const char *prog, char *const argv[],
         for (i = 1; i < argc; i++)
                 navv[n++] = argv[i];
         navv[n] = NULL;
+        return navv;
+}
 
+static int exec_loader_route(const char *prog, char *const argv[],
+                             char *const envp[])
+{
+        char **navv = build_loader_argv(prog, argv);
+        int saved;
+
+        if (navv == NULL) {
+                errno = ENOMEM;
+                return -1;
+        }
         dbg("exec via loader: %s %s", g_loader, prog);
         saved = errno;
         real_execve(g_loader, navv, envp);
@@ -5980,23 +5989,22 @@ static int exec_native_route(const char *prog, char *const argv[],
 
 static void nproot_unblock_sigsys(void);
 
-/* Re-enter through the nproot binary so the STATIC ELF guest gets the
- * ptrace backend (see the call site below).  Builds
+/* Build the nproot self re-exec argument vector and a cleaned
+ * environment (the shim's own LD_ and NPROOT_ entries stripped):
  *   nproot -r <rootfs> [-w <guest cwd>] [-0] -b /proc -b /dev -b /sys \
  *          [-b <user binds>] -- <path> [applet] <args...>
- * with the shim's own environment variables stripped, and execs it.
  * Only the busybox applet case keeps its old argv[0] (as the first
  * argument, the way the loader route inserts it); every other
- * mismatched argv[0] stays on the native route rather than guessing. */
-static int exec_ptrace_reroute(const char *path, char *const argv[],
-                               char *const envp[])
+ * mismatched argv[0] stays on the native route rather than guessing.
+ * Used by exec_ptrace_reroute (execve) and the posix_spawn hooks. */
+static int build_ptrace_spawn(const char *self, char ***out_argv,
+                              char ***out_env, const char *path,
+                              char *const argv[], char *const envp[])
 {
-        const char *self = getenv("NPROOT_SELF");
         const char *binds = getenv("NPROOT_BINDS");
         char cwd[PATH_MAX], **nargv, **nenv;
         char *slash, *a0base, *pbase;
         size_t nb = 0, i, n, na, ne;
-        int rc;
 
         if (self == NULL || self[0] != '/' || g_root_len == 0 ||
             real_access(self, X_OK) != 0)
@@ -6092,16 +6100,28 @@ static int exec_ptrace_reroute(const char *path, char *const argv[],
         }
         nenv[ne] = NULL;
 
-        dbg("exec reroute to ptrace backend: %s (static ELF)", path);
-        rc = real_execve(self, nargv, nenv);
-        (void)rc;      /* reached only when the exec itself failed */
-        {
-                int saved = errno;
+        *out_argv = nargv;
+        *out_env = nenv;
+        return 0;
+}
 
-                free(nargv);
-                free(nenv);
-                errno = saved;
-        }
+/* Re-enter through the nproot binary so the STATIC ELF guest gets the
+ * ptrace backend (see the call site in do_execve). */
+static int exec_ptrace_reroute(const char *path, char *const argv[],
+                               char *const envp[])
+{
+        char **nargv, **nenv;
+        int saved;
+
+        if (build_ptrace_spawn(getenv("NPROOT_SELF"), &nargv, &nenv,
+                               path, argv, envp) < 0)
+                return -1;
+        dbg("exec reroute to ptrace backend: %s (static ELF)", path);
+        real_execve(nargv[0], nargv, nenv);
+        saved = errno;        /* reached only when the exec failed */
+        free(nargv);
+        free(nenv);
+        errno = saved;
         return -1;            /* exec failed: caller keeps the native route */
 }
 
@@ -6248,6 +6268,88 @@ int execvp(const char *file, char *const argv[])
         return -1;
 }
 
+/* execl(3) family: musl resolves these to an internal execve with no
+ * PLT hop, so a fork+execl child bypassed every hook above and exec'd
+ * the raw guest path natively (ENOENT for anything only the rootfs
+ * provides).  Collect the variadic argv and fall through the same
+ * routing as execv/execvp. */
+int execl(const char *path, const char *arg0, ...)
+{
+        char *argv[4096];
+        va_list ap;
+        size_t n = 1;
+
+        init_real_all_once();
+        argv[0] = (char *)arg0;
+        if (arg0 != NULL) {
+                va_start(ap, arg0);
+                while (n < 4095) {
+                        const char *a = va_arg(ap, const char *);
+
+                        if (a == NULL)
+                                break;
+                        argv[n++] = (char *)a;
+                }
+                va_end(ap);
+        }
+        argv[n] = NULL;
+        return execv(path, argv);
+}
+
+int execle(const char *path, const char *arg0, ...)
+{
+        char *argv[4096], *envbuf[4096];
+        va_list ap;
+        size_t n = 1, e = 0;
+
+        init_real_all_once();
+        argv[0] = (char *)arg0;
+        va_start(ap, arg0);
+        if (arg0 != NULL) {
+                while (n < 4095) {
+                        const char *a = va_arg(ap, const char *);
+
+                        if (a == NULL)
+                                break;
+                        argv[n++] = (char *)a;
+                }
+        }
+        while (e < 4095) {
+                const char *v = va_arg(ap, const char *);
+
+                if (v == NULL)
+                        break;
+                envbuf[e++] = (char *)v;
+        }
+        va_end(ap);
+        argv[n] = NULL;
+        envbuf[e] = NULL;
+        return do_execve(path, argv, envbuf);
+}
+
+int execlp(const char *file, const char *arg0, ...)
+{
+        char *argv[4096];
+        va_list ap;
+        size_t n = 1;
+
+        init_real_all_once();
+        argv[0] = (char *)arg0;
+        if (arg0 != NULL) {
+                va_start(ap, arg0);
+                while (n < 4095) {
+                        const char *a = va_arg(ap, const char *);
+
+                        if (a == NULL)
+                                break;
+                        argv[n++] = (char *)a;
+                }
+                va_end(ap);
+        }
+        argv[n] = NULL;
+        return execvp(file, argv);
+}
+
 /* ------------------------------------------------------------------ */
 /* process-creation windows: bracket fork/posix_spawn in the debug log */
 /* ------------------------------------------------------------------ */
@@ -6281,17 +6383,67 @@ pid_t fork(void)
         return rc;
 }
 
+/* Route a spawned exec the way do_execve would: musl's spawn child
+ * execs through an internal (non-PLT) execve, so the GUEST path would
+ * otherwise reach the kernel untranslated -- apk runs its busybox
+ * triggers through posix_spawnp, and the raw path only exists under
+ * the rootfs, hence the trigger's exit 127.  Returns:
+ *   0 -> spawn g_loader with *out_argv, caller's env unchanged
+ *   1 -> spawn (*out_argv)[0] with *out_env (ptrace compat reroute)
+ *  -1 -> keep the native spawn (scripts, non-ELF: as before). */
+static int spawn_route_argv(const char *path, char *const argv[],
+                            char *const envp[], char ***out_argv,
+                            char ***out_env)
+{
+        char pbuf[PATH_MAX], interp[PATH_MAX];
+        const char *prog;
+        int is_elf, dyn;
+
+        if (path == NULL || argv == NULL || argv[0] == NULL)
+                return -1;
+        if (path[0] == '/')
+                reroot_guest_abs(pbuf, sizeof(pbuf), path);
+        else
+                snprintf(pbuf, sizeof(pbuf), "%s", path);
+        resolve_guest_links(pbuf, sizeof(pbuf));
+        prog = pbuf;
+        dyn = elf_interp(prog, interp, sizeof(interp), &is_elf);
+        dbg("spawn hook: %s is_elf=%d dyn=%d", prog, is_elf, dyn);
+        if (is_elf && dyn) {
+                *out_argv = build_loader_argv(prog, argv);
+                if (*out_argv == NULL)
+                        return -1;
+                return 0;       /* the loader, env as given */
+        }
+        if (is_elf && !dyn &&
+            build_ptrace_spawn(getenv("NPROOT_SELF"), out_argv, out_env,
+                               path, argv, envp) == 0)
+                return 1;       /* nproot self, cleaned env */
+        return -1;             /* script or unknown: native, as before */
+}
+
 int posix_spawn(pid_t *pid, const char *path,
                 const posix_spawn_file_actions_t *acts,
                 const posix_spawnattr_t *attr,
                 char *const argv[], char *const envp[])
 {
-        int rc;
+        char **sargv = NULL, **senv = NULL;
+        int rc, route;
 
         init_real_all_once();
         if (g_debug)
                 dbg("process window enter: posix_spawn %s", path);
-        rc = real_posix_spawn(pid, path, acts, attr, argv, envp);
+        route = spawn_route_argv(path, argv, envp, &sargv, &senv);
+        if (route == 0)
+                rc = real_posix_spawn(pid, g_loader, acts, attr,
+                                      sargv, envp);
+        else if (route == 1)
+                rc = real_posix_spawn(pid, sargv[0], acts, attr,
+                                      sargv, senv);
+        else
+                rc = real_posix_spawn(pid, path, acts, attr, argv, envp);
+        free(sargv);    /* the child copied them by now */
+        free(senv);
         nproot_unblock_sigsys();
         if (g_debug)
                 dbg("process window exit: posix_spawn rc=%d", rc);
@@ -6303,11 +6455,53 @@ int posix_spawnp(pid_t *pid, const char *file,
                  const posix_spawnattr_t *attr,
                  char *const argv[], char *const envp[])
 {
-        int rc;
+        char buf[PATH_MAX];
+        int rc, found = 0;
 
         init_real_all_once();
         if (g_debug)
                 dbg("process window enter: posix_spawnp %s", file);
+        if (file != NULL &&
+            (file[0] == '/' || strchr(file, '/') != NULL)) {
+                /* absolute, or relative-with-slash (musl's spawnp
+                 * execve's it against the cwd, no PATH search) */
+                rc = posix_spawn(pid, file, acts, attr, argv, envp);
+                nproot_unblock_sigsys();
+                if (g_debug)
+                        dbg("process window exit: posix_spawnp rc=%d", rc);
+                return rc;
+        }
+        /* search the guest PATH ourselves, like the execvp hook */
+        if (file != NULL) {
+                const char *p = getenv("PATH");
+
+                if (p != NULL) {
+                        char pathbuf[PATH_MAX];
+                        char *save = NULL;
+
+                        snprintf(pathbuf, sizeof(pathbuf), "%s", p);
+                        for (char *dir = strtok_r(pathbuf, ":", &save);
+                             dir != NULL;
+                             dir = strtok_r(NULL, ":", &save)) {
+                                if (dir[0] != '/')
+                                        continue;
+                                snprintf(buf, sizeof(buf), "%s/%s",
+                                         dir, file);
+                                if (access(buf, X_OK) == 0) {
+                                        found = 1;
+                                        break;
+                                }
+                        }
+                }
+                if (found) {
+                        rc = posix_spawn(pid, buf, acts, attr, argv, envp);
+                        nproot_unblock_sigsys();
+                        if (g_debug)
+                                dbg("process window exit: posix_spawnp rc=%d",
+                                    rc);
+                        return rc;
+                }
+        }
         rc = real_posix_spawnp(pid, file, acts, attr, argv, envp);
         nproot_unblock_sigsys();
         if (g_debug)
