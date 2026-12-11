@@ -541,7 +541,9 @@ int main(int argc, char *const argv[])
                  * stderr line is output that output-comparing suites
                  * have to filter.  */
                 if (!forced_ptrace) {
-                        const char *why = proto_infeasible_reason(tracee);
+                        const char *why =
+                                proto_infeasible_reason(tracee,
+                                                        &argv[status]);
 
                         if (why == NULL) {
                                 note(tracee, INFO, USER,
