@@ -6098,6 +6098,17 @@ static int build_ptrace_spawn(const char *self, char ***out_argv,
                         continue;
                 nenv[ne++] = envp[i];
         }
+        /* the re-entered nproot must supervise this static ELF with
+         * the ptrace backend: proto would hand it to the guest loader
+         * ("Not a valid dynamic program"), and the CLI's own static
+         * detection stays OFF by design (deliberately-static initial
+         * programs with host paths must keep their native proto
+         * semantics, see the CI policy-helper tests). */
+        {
+                static char backend[] = "NPROOT_BACKEND=ptrace";
+
+                nenv[ne++] = backend;
+        }
         nenv[ne] = NULL;
 
         *out_argv = nargv;
