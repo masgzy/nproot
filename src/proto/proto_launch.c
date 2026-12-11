@@ -774,6 +774,23 @@ const char *proto_infeasible_reason(const Tracee *tracee,
                 if (argv[0][0] == '/') {
                         snprintf(progbuf, sizeof(progbuf), "%s%s", root,
                                  argv[0]);
+                } else if (strchr(argv[0], '/') != NULL) {
+                        /* a relative path (apk execs its triggers this
+                         * way; per execvp semantics no PATH search):
+                         * resolve it against the guest cwd, which the
+                         * launcher's own cwd mirrors when it is inside
+                         * the rootfs, and "/" otherwise */
+                        char cwd[PATH_MAX];
+
+                        progbuf[0] = '\0';
+                        if (getcwd(cwd, sizeof(cwd)) != NULL) {
+                                if (strncmp(cwd, root, strlen(root)) == 0)
+                                        snprintf(progbuf, sizeof(progbuf),
+                                                 "%s/%s", cwd, argv[0]);
+                                else
+                                        snprintf(progbuf, sizeof(progbuf),
+                                                 "%s/%s", root, argv[0]);
+                        }
                 } else {
                         progbuf[0] = '\0';
                         for (i = 0; bindirs[i] != NULL; i++) {
