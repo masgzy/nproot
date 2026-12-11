@@ -93,7 +93,7 @@ int main(int argc, char **argv)
                         policy = argv[++i];
                 } else if (!strcmp(argv[i], "--mode")) {
                         const char *m = argv[++i];
-                        mode = !strcmp(m, "strict") ? 1
+                        mode = !strcmp(m, "eaccess") ? 3 : !strcmp(m, "strict") ? 1
                                        : !strcmp(m, "kill") ? 2 : 0;
                 } else if (!strcmp(argv[i], "--")) {
                         i++;
@@ -146,7 +146,7 @@ int main(int argc, char **argv)
                 ins[k++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K,
                                                         SECCOMP_RET_ALLOW);
         }
-        unsigned int deny = (mode == 2) ? SECCOMP_RET_KILL_PROCESS
+        unsigned int deny = (mode == 3) ? (SECCOMP_RET_ERRNO | 13) : (mode == 2) ? SECCOMP_RET_KILL_PROCESS
                                         : (SECCOMP_RET_TRAP | 0);
         ins[k++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, deny);
 
