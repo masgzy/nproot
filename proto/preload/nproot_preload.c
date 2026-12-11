@@ -6157,7 +6157,25 @@ static int do_execve(const char *path, char *const argv[], char *const envp[])
                                    argv, envp);
         }
 
-        prog = xlate(pbuf, sizeof(pbuf), path);
+        /* A relative program (busybox ash execs "bin/...", apk execs
+         * "lib/..."): resolve it against the guest cwd -- the host cwd
+         * mirrors it -- so the translation below sees an absolute
+         * guest path instead of falling back to a raw host exec. */
+        if (path[0] != '/') {
+                char cwd[PATH_MAX], relbuf[PATH_MAX];
+                const char *gcwd = "/";
+
+                if (real_getcwd(cwd, sizeof(cwd)) != NULL && g_root_len > 0 &&
+                    strncmp(cwd, g_root, g_root_len) == 0)
+                        gcwd = cwd + g_root_len;
+                if (gcwd[0] == '\0' || strcmp(gcwd, "/") == 0)
+                        snprintf(relbuf, sizeof(relbuf), "/%s", path);
+                else
+                        snprintf(relbuf, sizeof(relbuf), "%s/%s", gcwd, path);
+                prog = xlate(pbuf, sizeof(pbuf), relbuf);
+        } else {
+                prog = xlate(pbuf, sizeof(pbuf), path);
+        }
         if (prog == NULL || prog[0] != '/')
                 return real_execve(path, argv, envp);
         if (prog != pbuf)
@@ -6364,6 +6382,213 @@ int execlp(const char *file, const char *arg0, ...)
         }
         argv[n] = NULL;
         return execvp(file, argv);
+}
+
+/* ------------------------------------------------------------------ */
+/* execveat / fexecve: the fd-based exec family.  The kernel resolves  */
+/* them without a path our hooks ever see, so resolve the fd back to  */
+/* its (guest) path through /proc/self/fd and run the same routing.   */
+/* ------------------------------------------------------------------ */
+static char *fd_to_guest_path(int fd, char *buf, size_t sz)
+{
+        char link[48], host[PATH_MAX];
+        ssize_t n;
+
+        snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+        n = real_readlink(link, host, sizeof(host) - 1);
+        if (n < 0)
+                return NULL;
+        host[n] = '\0';
+        if (g_root_len > 0 && strncmp(host, g_root, g_root_len) == 0) {
+                if (host[g_root_len] == '\0')
+                    snprintf(buf, sz, "/");
+                else
+                    snprintf(buf, sz, "%s", host + g_root_len);
+        } else {
+                snprintf(buf, sz, "%s", host);  /* foreign file: native */
+        }
+        return buf;
+}
+
+int execveat(int dirfd, const char *path, char *const argv[],
+             char *const envp[], int flags)
+{
+        char target[PATH_MAX], dirbuf[PATH_MAX];
+
+        init_real_all_once();
+        if (path == NULL) {
+                errno = EFAULT;
+                return -1;
+        }
+        if ((flags & AT_EMPTY_PATH) != 0 || path[0] == '\0') {
+                if (fd_to_guest_path(dirfd, target, sizeof(target)) == NULL) {
+                        errno = ENOENT;
+                        return -1;
+                }
+                return do_execve(target, argv,
+                                  envp != NULL ? envp : environ);
+        }
+        if (path[0] == '/')
+                return do_execve(path, argv, envp != NULL ? envp : environ);
+        /* relative to dirfd: /proc/self/fd/N gives the host directory */
+        if (fd_to_guest_path(dirfd, dirbuf, sizeof(dirbuf)) == NULL) {
+                errno = ENOENT;
+                return -1;
+        }
+        if (strcmp(dirbuf, "/") == 0)
+                snprintf(target, sizeof(target), "/%s", path);
+        else
+                snprintf(target, sizeof(target), "%s/%s", dirbuf, path);
+        return do_execve(target, argv, envp != NULL ? envp : environ);
+}
+
+int fexecve(int fd, char *const argv[], char *const envp[])
+{
+        return execveat(fd, "", argv, envp, AT_EMPTY_PATH);
+}
+
+/* ------------------------------------------------------------------ */
+/* system(3) / popen(3): glibc runs these through its own internal    */
+/* spawn (no PLT hop through the hooked posix_spawn), so a raw host    */
+/* /bin/sh would run unhooked.  Implement them on the fork-based      */
+/* engine instead: the child execs through the hooks above.          */
+/* ------------------------------------------------------------------ */
+static int np_do_spawn(pid_t *pid, const char *path,
+                       const posix_spawn_file_actions_t *acts,
+                       const posix_spawnattr_t *attr, char *const argv[],
+                       char *const envp[], int use_path);
+
+int system(const char *command)
+{
+        char *argv[4];
+        int st = -1;
+        pid_t pid;
+        int rc;
+
+        init_real_all_once();
+        if (command == NULL) {
+                /* availability probe, like the real system() */
+                return real_access("/bin/sh", X_OK) == 0;
+        }
+        argv[0] = (char *)"sh";
+        argv[1] = (char *)"-c";
+        argv[2] = (char *)command;
+        argv[3] = NULL;
+        rc = np_do_spawn(&pid, "/bin/sh", NULL, NULL, argv, environ, 1);
+        if (rc != 0) {
+                errno = rc;
+                return -1;
+        }
+        if (waitpid(pid, &st, 0) < 0)
+                return -1;
+        return st;
+}
+
+struct np_popen {
+        FILE *f;
+        pid_t pid;
+        struct np_popen *next;
+};
+static struct np_popen *np_popen_list;
+
+FILE *popen(const char *command, const char *type)
+{
+        char *argv[4];
+        struct np_popen *slot;
+        int pfd[2];
+        pid_t pid;
+        int rc, r;
+
+        init_real_all_once();
+        if (command == NULL || type == NULL ||
+            (type[0] != 'r' && type[0] != 'w') || type[1] != '\0') {
+                errno = EINVAL;
+                return NULL;
+        }
+        if (pipe(pfd) < 0)
+                return NULL;
+        argv[0] = (char *)"sh";
+        argv[1] = (char *)"-c";
+        argv[2] = (char *)command;
+        argv[3] = NULL;
+        pid = fork();
+        if (pid < 0) {
+                r = errno;
+                close(pfd[0]);
+                close(pfd[1]);
+                errno = r;
+                return NULL;
+        }
+        if (pid == 0) {
+                if (type[0] == 'r') {
+                        close(pfd[0]);
+                        if (pfd[1] != STDOUT_FILENO) {
+                                dup2(pfd[1], STDOUT_FILENO);
+                                close(pfd[1]);
+                        }
+                } else {
+                        close(pfd[1]);
+                        if (pfd[0] != STDIN_FILENO) {
+                                dup2(pfd[0], STDIN_FILENO);
+                                close(pfd[0]);
+                        }
+                }
+                execvp("sh", argv);        /* the hooked one: translated */
+                _exit(127);
+        }
+        if (type[0] == 'r')
+                close(pfd[1]);
+        else
+                close(pfd[0]);
+        slot = malloc(sizeof(*slot));
+        if (slot == NULL) {
+                r = errno;
+                if (type[0] == 'r')
+                        close(pfd[0]);
+                else
+                        close(pfd[1]);
+                errno = r;
+                return NULL;
+        }
+        slot->f = fdopen(type[0] == 'r' ? pfd[0] : pfd[1], type);
+        if (slot->f == NULL) {
+                r = errno;
+                free(slot);
+                if (type[0] == 'r')
+                        close(pfd[0]);
+                else
+                        close(pfd[1]);
+                errno = r;
+                return NULL;
+        }
+        slot->pid = pid;
+        slot->next = np_popen_list;
+        np_popen_list = slot;
+        return slot->f;
+}
+
+int pclose(FILE *f)
+{
+        struct np_popen **pp, *p;
+        int st = -1;
+
+        for (pp = &np_popen_list; *pp != NULL; pp = &(*pp)->next) {
+                if ((*pp)->f == f)
+                        break;
+        }
+        if (*pp == NULL) {
+                errno = EINVAL;
+                return -1;
+        }
+        p = *pp;
+        *pp = p->next;
+        fclose(f);
+        if (waitpid(p->pid, &st, 0) < 0) {
+                free(p);
+                return -1;
+        }
+        free(p);
+        return st;
 }
 
 /* ------------------------------------------------------------------ */
@@ -6803,5 +7028,18 @@ long syscall(long number, ...)
         for (i = 0; i < 6; i++)
                 a[i] = va_arg(ap, long);
         va_end(ap);
+        if (number == SYS_execve && a[0] != 0) {
+                /* route the raw syscall through the same exec hooks
+                 * (static binaries, Go runtimes) */
+                do_execve((const char *)a[0], (char *const *)a[1],
+                          (char *const *)a[2]);
+                return -1;        /* exec failed inside the hook */
+        }
+        if (number == SYS_execveat && a[1] != 0) {
+                execveat((int)a[0], (const char *)a[1],
+                         (char *const *)a[2], (char *const *)a[3],
+                         (int)a[4]);
+                return -1;
+        }
         return real_syscall(number, a[0], a[1], a[2], a[3], a[4], a[5]);
 }
