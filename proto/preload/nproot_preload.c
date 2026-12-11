@@ -2637,23 +2637,113 @@ int symlinkat(const char *target, int newdirfd, const char *linkpath)
                               xlate_follow(b2, sizeof(b2), linkpath));
 }
 
+/* Managed Android topologies can refuse hardlink creation outright
+ * (linkat(2) -> EACCES) even inside the app's own files.  apk-tools
+ * 3.x writes every repository index into an O_TMPFILE and then
+ * materializes it in the cache dir with
+ *
+ *   linkat(AT_FDCWD, "/proc/self/fd/<fd>", cachedir_fd,
+ *         "APKINDEX.<repo>.tar.gz.tmp.<pid>", AT_SYMLINK_FOLLOW)
+ *
+ * so such a denial surfaces as apk "Permission denied" on every
+ * repository while DNS, TCP and TLS are all healthy (verified: the
+ * only fatal EACCES in a full traced apk run is that linkat, 2x per
+ * run; busybox wget on the same URL succeeds).  Emulate the refused
+ * link by copying the source into the target through the plain
+ * syscalls such environments allow.  apk links into a pid-unique
+ * ".tmp.<pid>" name and renames it into place itself, so a plain
+ * O_EXCL create preserves the visible outcome; only inode identity
+ * and link count differ from a true hardlink. */
+static int linkat_copy_fallback(int olddirfd, const char *old,
+                                int newdirfd, const char *new, int flags)
+{
+        char procfd[32];
+        const char *src = old;
+        int srcfd = -1, dstfd = -1, r = -1;
+        char buf[16384];
+
+        /* linkat(AT_EMPTY_PATH) needs CAP_DAC_READ_SEARCH; the
+         * unprivileged equivalent goes through /proc/self/fd. */
+        if ((flags & AT_EMPTY_PATH) && old && old[0] == '\0') {
+                snprintf(procfd, sizeof(procfd), "/proc/self/fd/%d",
+                         olddirfd);
+                src = procfd;
+        }
+
+        dbg("linkat refused; emulating by copy: %s -> %s", src, new);
+
+        srcfd = real_openat(olddirfd, src, O_RDONLY | O_CLOEXEC |
+                            ((flags & AT_SYMLINK_FOLLOW) ? 0 : O_NOFOLLOW));
+        if (srcfd < 0)
+                goto out;
+
+        /* the source fd usually sits at EOF (apk wrote the whole
+         * index into the O_TMPFILE before linking); rewind, but
+         * tolerate failure (non-seekable sources cannot be hardlinked
+         * either) */
+        (void)syscall(SYS_lseek, srcfd, 0, SEEK_SET);
+
+        dstfd = real_openat(newdirfd, new,
+                            O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        if (dstfd < 0)
+                goto out;
+
+        for (;;) {
+                long n = syscall(SYS_read, srcfd, buf, sizeof(buf));
+                if (n < 0)
+                        goto out;
+                if (n == 0)
+                        break;
+                char *p = buf;
+                while (n > 0) {
+                        long w = syscall(SYS_write, dstfd, p, n);
+                        if (w <= 0)
+                                goto out;
+                        p += w;
+                        n -= w;
+                }
+        }
+        r = 0;
+out:
+        if (srcfd >= 0)
+                syscall(SYS_close, srcfd);
+        if (dstfd >= 0) {
+                syscall(SYS_close, dstfd);
+                if (r != 0)
+                        real_unlinkat(newdirfd, new, 0);
+        }
+        return r;
+}
+
 int link(const char *old, const char *new)
 {
         char b1[PATH_MAX], b2[PATH_MAX];
+        int rc;
 
         init_real_all_once();
-        return real_link(xlate_follow(b1, sizeof(b1), old),
-                         xlate_follow(b2, sizeof(b2), new));
+        rc = real_link(xlate_follow(b1, sizeof(b1), old),
+                       xlate_follow(b2, sizeof(b2), new));
+        if (rc == 0)
+                return 0;
+        if (errno != EACCES && errno != EPERM && errno != ENOSYS)
+                return rc;
+        return linkat_copy_fallback(AT_FDCWD, b1, AT_FDCWD, b2, 0);
 }
 
 int linkat(int olddirfd, const char *old, int newdirfd, const char *new,
            int flags)
 {
         char b1[PATH_MAX], b2[PATH_MAX];
+        int rc;
 
         init_real_all_once();
-        return real_linkat(olddirfd, xlate_follow(b1, sizeof(b1), old),
-                           newdirfd, xlate_follow(b2, sizeof(b2), new), flags);
+        rc = real_linkat(olddirfd, xlate_follow(b1, sizeof(b1), old),
+                         newdirfd, xlate_follow(b2, sizeof(b2), new), flags);
+        if (rc == 0)
+                return 0;
+        if (errno != EACCES && errno != EPERM && errno != ENOSYS)
+                return rc;
+        return linkat_copy_fallback(olddirfd, b1, newdirfd, b2, flags);
 }
 
 ssize_t readlink(const char *path, char *buf, size_t bufsz)
