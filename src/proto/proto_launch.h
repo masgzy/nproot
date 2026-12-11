@@ -16,7 +16,8 @@
  * cannot (the caller decides whether that is an error or a reason to
  * fall back to the ptrace backend).
  */
-extern const char *proto_infeasible_reason(const Tracee *tracee);
+extern const char *proto_infeasible_reason(const Tracee *tracee,
+                                           char *const argv[]);
 
 /**
  * The libc family of the guest loader as probed by the last

@@ -5980,6 +5980,131 @@ static int exec_native_route(const char *prog, char *const argv[],
 
 static void nproot_unblock_sigsys(void);
 
+/* Re-enter through the nproot binary so the STATIC ELF guest gets the
+ * ptrace backend (see the call site below).  Builds
+ *   nproot -r <rootfs> [-w <guest cwd>] [-0] -b /proc -b /dev -b /sys \
+ *          [-b <user binds>] -- <path> [applet] <args...>
+ * with the shim's own environment variables stripped, and execs it.
+ * Only the busybox applet case keeps its old argv[0] (as the first
+ * argument, the way the loader route inserts it); every other
+ * mismatched argv[0] stays on the native route rather than guessing. */
+static int exec_ptrace_reroute(const char *path, char *const argv[],
+                               char *const envp[])
+{
+        const char *self = getenv("NPROOT_SELF");
+        const char *binds = getenv("NPROOT_BINDS");
+        char cwd[PATH_MAX], **nargv, **nenv;
+        char *slash, *a0base, *pbase;
+        size_t nb = 0, i, n, na, ne;
+        int rc;
+
+        if (self == NULL || self[0] != '/' || g_root_len == 0 ||
+            real_access(self, X_OK) != 0)
+                return -1;
+
+        /* the guest cwd, host-side minus the root prefix (what the
+         * getcwd hook presents); "/" when outside the rootfs */
+        cwd[0] = '/';
+        cwd[1] = '\0';
+        if (real_getcwd(cwd, sizeof(cwd)) != NULL &&
+            strncmp(cwd, g_root, g_root_len) == 0 &&
+            (cwd[g_root_len] == '/' || cwd[g_root_len] == '\0')) {
+                char guest[PATH_MAX];
+
+                if (cwd[g_root_len] == '\0')
+                        snprintf(guest, sizeof(guest), "/");
+                else
+                        snprintf(guest, sizeof(guest), "%s",
+                                 cwd + g_root_len);
+                snprintf(cwd, sizeof(cwd), "%s", guest);
+        }
+
+        if (binds != NULL)
+                nb = strlen(binds) / 4 + 1;      /* upper bound: "a:b;" */
+
+        for (na = 0; argv[na] != NULL; na++)
+                ;
+        for (ne = 0; envp[ne] != NULL; ne++)
+                ;
+        nargv = malloc(sizeof(char *) * (na + nb * 2 + 16));
+        nenv = malloc(sizeof(char *) * (ne + 1));
+        if (nargv == NULL || nenv == NULL) {
+                free(nargv);
+                free(nenv);
+                return -1;
+        }
+
+        n = 0;
+        nargv[n++] = (char *)self;
+        nargv[n++] = (char *)"-r";
+        nargv[n++] = (char *)g_root;
+        if (cwd[0] == '/' && cwd[1] != '\0') {
+                nargv[n++] = (char *)"-w";
+                nargv[n++] = cwd;
+        }
+        if (g_fake_id0)
+                nargv[n++] = (char *)"-0";
+        nargv[n++] = (char *)"-b";
+        nargv[n++] = (char *)"/proc";
+        nargv[n++] = (char *)"-b";
+        nargv[n++] = (char *)"/dev";
+        nargv[n++] = (char *)"-b";
+        nargv[n++] = (char *)"/sys";
+        if (binds != NULL && binds[0] != '\0') {
+                char *bcopy = strdup(binds);
+                char *p = bcopy, *sep;
+
+                if (bcopy != NULL) {
+                        while (p != NULL && p[0] != '\0') {
+                                sep = strchr(p, ';');
+                                if (sep != NULL)
+                                        *sep = '\0';
+                                if (strchr(p, ':') != NULL) {
+                                        nargv[n++] = (char *)"-b";
+                                        nargv[n++] = p;
+                                }
+                                p = sep != NULL ? sep + 1 : NULL;
+                        }
+                }
+        }
+        nargv[n++] = (char *)"--";
+        nargv[n++] = (char *)path;
+        /* busybox applet dispatch: argv[0] naming an applet while the
+         * program is busybox keeps working via the inserted argument
+         * (the loader route does the same for musl guests) */
+        a0base = argv[0] != NULL ? strrchr(argv[0], '/') : NULL;
+        a0base = a0base != NULL ? a0base + 1 : argv[0];
+        slash = strrchr(path, '/');
+        pbase = slash != NULL ? slash + 1 : path;
+        if (a0base != NULL && strcmp(a0base, pbase) != 0 &&
+            strstr(pbase, "busybox") != NULL)
+                nargv[n++] = argv[0];
+        for (i = 1; argv[i] != NULL; i++)
+                nargv[n++] = argv[i];
+        nargv[n] = NULL;
+
+        ne = 0;
+        for (i = 0; envp[i] != NULL; i++) {
+                if (strncmp(envp[i], "LD_", 3) == 0 ||
+                    strncmp(envp[i], "NPROOT_", 7) == 0)
+                        continue;
+                nenv[ne++] = envp[i];
+        }
+        nenv[ne] = NULL;
+
+        dbg("exec reroute to ptrace backend: %s (static ELF)", path);
+        rc = real_execve(self, nargv, nenv);
+        (void)rc;      /* reached only when the exec itself failed */
+        {
+                int saved = errno;
+
+                free(nargv);
+                free(nenv);
+                errno = saved;
+        }
+        return -1;            /* exec failed: caller keeps the native route */
+}
+
 static int do_execve(const char *path, char *const argv[], char *const envp[])
 {
         static __thread char *nargv[4096];
@@ -6052,6 +6177,21 @@ not_script:
                 if (interp[0] == '\0' || interp_matches_loader(interp))
                         return exec_loader_route(prog, rest, envp);
                 return exec_native_route(prog, rest, envp);
+        }
+        /* Compatibility layer: a STATIC ELF cannot carry the
+         * LD_PRELOAD translation -- apk's busybox triggers exited
+         * with 127 and static Go/CGO-free programs read the HOST
+         * /etc.  Re-enter through the nproot binary itself (the
+         * launcher exports its path as NPROOT_SELF): the CLI sees a
+         * guest without a dynamic loader and supervises it with the
+         * ptrace backend instead, which translates static code too.
+         * NPROOT_PTRACE_COMPAT=0 opts out (back to native exec). */
+        if (is_elf && !dyn) {
+                const char *opt = getenv("NPROOT_PTRACE_COMPAT");
+
+                if ((opt == NULL || strcmp(opt, "0") != 0) &&
+                    exec_ptrace_reroute(path, rest, envp) == 0)
+                        return 0;       /* execve never returns on success */
         }
         return real_execve(prog, rest, envp);
 }
