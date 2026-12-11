@@ -944,6 +944,65 @@ static void proto_supervise(Tracee *tracee, pid_t guest)
         _exit(0);
 }
 
+/* Is @path (a host-side file) an ELF without a PT_INTERP, i.e. a static
+ * executable the LD_PRELOAD translation cannot ride along with? */
+static int elf_is_static(const char *path)
+{
+        unsigned char hdr[64];
+        Elf64_Ehdr *eh = (Elf64_Ehdr *)hdr;
+        uint64_t phoff;
+        uint16_t phentsize, phnum;
+        int fd, i;
+
+        fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0 || read(fd, hdr, sizeof(hdr)) != (ssize_t)sizeof(hdr))
+                { if (fd >= 0) close(fd); return -1; }
+        close(fd);
+        if (memcmp(hdr, ELFMAG, SELFMAG) != 0)
+                return -1;
+        if (hdr[EI_CLASS] != ELFCLASS64)
+                return -1;
+        if (eh->e_type != ET_EXEC && eh->e_type != ET_DYN)
+                return -1;
+        phoff = eh->e_phoff;
+        phentsize = eh->e_phentsize;
+        phnum = eh->e_phnum;
+        if (phentsize < (uint16_t)sizeof(Elf64_Phdr))
+                return -1;
+        for (i = 0; i < phnum && i < 64; i++) {
+                unsigned char ph[56];
+                Elf64_Phdr *p = (Elf64_Phdr *)ph;
+
+                fd = open(path, O_RDONLY | O_CLOEXEC);
+                if (fd < 0)
+                        return -1;
+                if (lseek(fd, (off_t)(phoff + (uint64_t)i * phentsize),
+                          SEEK_SET) < 0 ||
+                    read(fd, ph, sizeof(Elf64_Phdr)) !=
+                            (ssize_t)sizeof(Elf64_Phdr)) {
+                        close(fd);
+                        return -1;
+                }
+                close(fd);
+                if (p->p_type == PT_INTERP)
+                        return 0;
+        }
+        return 1;
+}
+
+/* Run a static initial program natively, the way a glibc loader
+ * transparently treats a static argument (and what the CI policy
+ * helper relies on: it re-enters the guest loader itself via
+ * NPROOT_ROOT/NPROOT_LOADER, so the environment must stay intact --
+ * LD_PRELOAD included; the static binary itself never loads it). */
+static void exec_static_native(Tracee *tracee, const char *prog,
+                               char *const argv[])
+{
+        note(tracee, INFO, USER,
+             "初始程序是静态 ELF：原生执行（无路径翻译）");
+        execv(prog, argv);
+}
+
 void proto_launch(Tracee *tracee, char *const argv[])
 {
         const char *root, *prog, *wdir;
@@ -1135,6 +1194,13 @@ void proto_launch(Tracee *tracee, char *const argv[])
                 if (strcmp(pb, "busybox") == 0 && strcmp(ob, "busybox") != 0)
                         applet_arg = ob;
         }
+
+        /* A static initial ELF cannot ride the guest loader (musl's
+         * ld.so refuses it with "Not a valid dynamic program").  Run it
+         * natively instead -- no translation, exactly what the CI
+         * policy-helper design and static entrypoints expect. */
+        if (elf_is_static(progbuf) == 1)
+                exec_static_native(tracee, progbuf, argv);
 
         /* environment for the shim */
         setenv("NPROOT_ROOT", root, 1);
