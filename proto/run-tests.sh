@@ -581,6 +581,125 @@ else
         report SKIP t16-apt-update "rootfs has no apt-get"
 fi
 
+# --- t17 linkat copy fallback: preserve raw xlate_follow paths ---------
+# apk-tools 3.x links an O_TMPFILE index from /proc/self/fd/<fd> into
+# its cache.  A managed Android filesystem may reject linkat with EACCES;
+# the shim must copy the open inode instead.  The source path is shared
+# /proc (returned unchanged by xlate_follow), while the destination is a
+# relative name (also returned unchanged).  This catches accidentally
+# using the translation scratch buffers when xlate_follow returned the
+# caller's original pointer.
+if ! command -v cc >/dev/null 2>&1; then
+        report SKIP t17-linkat-copy "needs cc"
+elif ! { ls "$ROOTFS"/lib*/ld-linux-* >/dev/null 2>&1 || \
+          ls "$ROOTFS"/usr/lib*/ld-linux-* >/dev/null 2>&1 || \
+          ls "$ROOTFS"/lib64/ld-linux-* >/dev/null 2>&1; }; then
+        report SKIP t17-linkat-copy "needs a glibc rootfs matching the host"
+elif [ ! -d /dev/shm ] || [ ! -w /dev/shm ]; then
+        report SKIP t17-linkat-copy "needs a writable /dev/shm tmpfs"
+else
+        t17dir=$(mktemp -d /dev/shm/nproot-linkat.XXXXXX)
+        cat > "$t17dir/linkat-copy.c" <<'EOF'
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+
+int main(int argc, char **argv)
+{
+        static const char payload[] = "index-content";
+        const char *directory = argc > 1 ? argv[1] : "/dev/shm/nproot-linkat-test";
+        char procfd[64], got[sizeof(payload)];
+        struct sock_filter filter[] = {
+                BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+                         offsetof(struct seccomp_data, nr)),
+                BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_linkat, 0, 1),
+                BPF_STMT(BPF_RET | BPF_K,
+                         SECCOMP_RET_ERRNO | (EACCES & SECCOMP_RET_DATA)),
+                BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        };
+        struct sock_fprog prog = {
+                .len = (unsigned short)(sizeof(filter) / sizeof(filter[0])),
+                .filter = filter,
+        };
+        int dirfd, tmpfd, outfd;
+        ssize_t n;
+
+        dirfd = open(directory, O_RDONLY | O_DIRECTORY);
+        if (dirfd < 0) {
+                perror("open bound tmpfs directory");
+                return 1;
+        }
+#ifndef O_TMPFILE
+        return 77;
+#else
+        tmpfd = openat(dirfd, ".", O_TMPFILE | O_RDWR, 0600);
+        if (tmpfd < 0) {
+                if (errno == EOPNOTSUPP || errno == EINVAL || errno == EISDIR)
+                        return 77;
+                perror("open O_TMPFILE");
+                return 1;
+        }
+#endif
+        if (write(tmpfd, payload, sizeof(payload)) != sizeof(payload)) {
+                perror("write O_TMPFILE");
+                return 1;
+        }
+        if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 ||
+            prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0) {
+                perror("install linkat denial filter");
+                return 77;
+        }
+        snprintf(procfd, sizeof(procfd), "/proc/self/fd/%d", tmpfd);
+        if (linkat(AT_FDCWD, procfd, dirfd, "index.tmp",
+                   AT_SYMLINK_FOLLOW) != 0) {
+                perror("linkat copy fallback");
+                return 1;
+        }
+        outfd = openat(dirfd, "index.tmp", O_RDONLY);
+        if (outfd < 0) {
+                perror("open copied index");
+                return 1;
+        }
+        n = read(outfd, got, sizeof(got));
+        if (n != sizeof(payload) || memcmp(got, payload, sizeof(payload))) {
+                fprintf(stderr, "copied index contents differ\n");
+                return 1;
+        }
+        puts("linkat-copy-ok");
+        return 0;
+}
+EOF
+        if cc -O2 -Wall -Wextra "$t17dir/linkat-copy.c" \
+                -o "$t17dir/linkat-copy" 2>/dev/null; then
+                out=$("$LITE" -r "$ROOTFS" -- \
+                        "$t17dir/linkat-copy" "$t17dir" 2>&1)
+                st=$?
+                case "$st:$out" in
+                0:*linkat-copy-ok*)
+                        report PASS t17-linkat-copy "EACCES fallback copies O_TMPFILE through returned paths"
+                        ;;
+                77:*)
+                        report SKIP t17-linkat-copy "host filesystem or seccomp cannot run the probe"
+                        ;;
+                *)
+                        report FAIL t17-linkat-copy "rc=$st: $out"
+                        ;;
+                esac
+        else
+                report SKIP t17-linkat-copy "host compiler cannot build the probe"
+        fi
+        rm -rf "$t17dir"
+fi
+
 echo "----------------------------------------"
 echo "summary: $pass passed, $fail failed, $skipped skipped"
 [ "$fail" -eq 0 ]

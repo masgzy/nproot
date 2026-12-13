@@ -2718,32 +2718,38 @@ out:
 int link(const char *old, const char *new)
 {
         char b1[PATH_MAX], b2[PATH_MAX];
+        const char *oldpath, *newpath;
         int rc;
 
         init_real_all_once();
-        rc = real_link(xlate_follow(b1, sizeof(b1), old),
-                       xlate_follow(b2, sizeof(b2), new));
+        oldpath = xlate_follow(b1, sizeof(b1), old);
+        newpath = xlate_follow(b2, sizeof(b2), new);
+        rc = real_link(oldpath, newpath);
         if (rc == 0)
                 return 0;
         if (errno != EACCES && errno != EPERM && errno != ENOSYS)
                 return rc;
-        return linkat_copy_fallback(AT_FDCWD, b1, AT_FDCWD, b2, 0);
+        return linkat_copy_fallback(AT_FDCWD, oldpath,
+                                    AT_FDCWD, newpath, 0);
 }
 
 int linkat(int olddirfd, const char *old, int newdirfd, const char *new,
            int flags)
 {
         char b1[PATH_MAX], b2[PATH_MAX];
+        const char *oldpath, *newpath;
         int rc;
 
         init_real_all_once();
-        rc = real_linkat(olddirfd, xlate_follow(b1, sizeof(b1), old),
-                         newdirfd, xlate_follow(b2, sizeof(b2), new), flags);
+        oldpath = xlate_follow(b1, sizeof(b1), old);
+        newpath = xlate_follow(b2, sizeof(b2), new);
+        rc = real_linkat(olddirfd, oldpath, newdirfd, newpath, flags);
         if (rc == 0)
                 return 0;
         if (errno != EACCES && errno != EPERM && errno != ENOSYS)
                 return rc;
-        return linkat_copy_fallback(olddirfd, b1, newdirfd, b2, flags);
+        return linkat_copy_fallback(olddirfd, oldpath,
+                                    newdirfd, newpath, flags);
 }
 
 ssize_t readlink(const char *path, char *buf, size_t bufsz)
