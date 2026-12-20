@@ -584,11 +584,11 @@ fi
 # --- t17 linkat copy fallback: preserve raw xlate_follow paths ---------
 # apk-tools 3.x links an O_TMPFILE index from /proc/self/fd/<fd> into
 # its cache.  A managed Android filesystem may reject linkat with EACCES;
-# the shim must copy the open inode instead.  The source path is shared
-# /proc (returned unchanged by xlate_follow), while the destination is a
-# relative name (also returned unchanged).  This catches accidentally
-# using the translation scratch buffers when xlate_follow returned the
-# caller's original pointer.
+# the shim must copy the open inode instead, including its basic mode bits.
+# The source path is shared /proc (returned unchanged by xlate_follow), while
+# the destination is a relative name (also returned unchanged).  This catches
+# accidentally using the translation scratch buffers when xlate_follow
+# returned the caller's original pointer.
 if ! command -v cc >/dev/null 2>&1; then
         report SKIP t17-linkat-copy "needs cc"
 elif ! { ls "$ROOTFS"/lib*/ld-linux-* >/dev/null 2>&1 || \
@@ -606,6 +606,7 @@ else
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <linux/audit.h>
 #include <linux/filter.h>
@@ -616,8 +617,10 @@ else
 int main(int argc, char **argv)
 {
         static const char payload[] = "index-content";
+        const mode_t source_mode = 0755;
         const char *directory = argc > 1 ? argv[1] : "/dev/shm/nproot-linkat-test";
         char procfd[64], got[sizeof(payload)];
+        struct stat st;
         struct sock_filter filter[] = {
                 BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
                          offsetof(struct seccomp_data, nr)),
@@ -649,6 +652,11 @@ int main(int argc, char **argv)
                 return 1;
         }
 #endif
+        if (fchmod(tmpfd, source_mode) != 0) {
+                perror("chmod O_TMPFILE source");
+                return 1;
+        }
+        umask(0077);
         if (write(tmpfd, payload, sizeof(payload)) != sizeof(payload)) {
                 perror("write O_TMPFILE");
                 return 1;
@@ -672,6 +680,11 @@ int main(int argc, char **argv)
         n = read(outfd, got, sizeof(got));
         if (n != sizeof(payload) || memcmp(got, payload, sizeof(payload))) {
                 fprintf(stderr, "copied index contents differ\n");
+                return 1;
+        }
+        if (fstatat(dirfd, "index.tmp", &st, 0) != 0 ||
+            (st.st_mode & 0777) != source_mode) {
+                fprintf(stderr, "copied index mode differs\n");
                 return 1;
         }
         puts("linkat-copy-ok");

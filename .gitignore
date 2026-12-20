@@ -21,3 +21,6 @@
 /src/shim-musl.so
 /src/shim-*-embedded.o
 /src/preload/
+/.mailmap
+/core
+/ubuntu.tar.gz

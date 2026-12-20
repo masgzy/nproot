@@ -118,6 +118,8 @@
 #include <ucontext.h>
 #include <unistd.h>
 
+#include "linkat_fallback.h"
+
 static ssize_t (*real_readlink)(const char *, char *, size_t);
 
 /* ------------------------------------------------------------------ */
@@ -2654,65 +2656,18 @@ int symlinkat(const char *target, int newdirfd, const char *linkpath)
  * ".tmp.<pid>" name and renames it into place itself, so a plain
  * O_EXCL create preserves the visible outcome; only inode identity
  * and link count differ from a true hardlink. */
+static void linkat_fallback_debug(const char *src, const char *dst)
+{
+        dbg("linkat refused; emulating by copy: %s -> %s", src, dst);
+}
+
 static int linkat_copy_fallback(int olddirfd, const char *old,
                                 int newdirfd, const char *new, int flags)
 {
-        char procfd[32];
-        const char *src = old;
-        int srcfd = -1, dstfd = -1, r = -1;
-        char buf[16384];
-
-        /* linkat(AT_EMPTY_PATH) needs CAP_DAC_READ_SEARCH; the
-         * unprivileged equivalent goes through /proc/self/fd. */
-        if ((flags & AT_EMPTY_PATH) && old && old[0] == '\0') {
-                snprintf(procfd, sizeof(procfd), "/proc/self/fd/%d",
-                         olddirfd);
-                src = procfd;
-        }
-
-        dbg("linkat refused; emulating by copy: %s -> %s", src, new);
-
-        srcfd = real_openat(olddirfd, src, O_RDONLY | O_CLOEXEC |
-                            ((flags & AT_SYMLINK_FOLLOW) ? 0 : O_NOFOLLOW));
-        if (srcfd < 0)
-                goto out;
-
-        /* the source fd usually sits at EOF (apk wrote the whole
-         * index into the O_TMPFILE before linking); rewind, but
-         * tolerate failure (non-seekable sources cannot be hardlinked
-         * either) */
-        (void)syscall(SYS_lseek, srcfd, 0, SEEK_SET);
-
-        dstfd = real_openat(newdirfd, new,
-                            O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-        if (dstfd < 0)
-                goto out;
-
-        for (;;) {
-                long n = syscall(SYS_read, srcfd, buf, sizeof(buf));
-                if (n < 0)
-                        goto out;
-                if (n == 0)
-                        break;
-                char *p = buf;
-                while (n > 0) {
-                        long w = syscall(SYS_write, dstfd, p, n);
-                        if (w <= 0)
-                                goto out;
-                        p += w;
-                        n -= w;
-                }
-        }
-        r = 0;
-out:
-        if (srcfd >= 0)
-                syscall(SYS_close, srcfd);
-        if (dstfd >= 0) {
-                syscall(SYS_close, dstfd);
-                if (r != 0)
-                        real_unlinkat(newdirfd, new, 0);
-        }
-        return r;
+        return nproot_linkat_copy_fallback(
+                olddirfd, old, newdirfd, new, flags,
+                real_openat, real_fstatat, real_fchmod, real_unlinkat,
+                linkat_fallback_debug);
 }
 
 int link(const char *old, const char *new)
