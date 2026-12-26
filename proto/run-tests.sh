@@ -112,6 +112,15 @@ else
         report FAIL t4-stat "stat /bin/ls failed (rc=$?): $out"
 fi
 
+# A host path with the same name would mask a missing translation.
+fsdir=$(mktemp -d "$ROOTFS/tmp/apt-archives.XXXXXX") || exit 1
+if out=$(guest /bin/stat -f "/tmp/${fsdir##*/}/" 2>&1); then
+        report PASS t4-statfs "filesystem stats on a guest-only directory"
+else
+        report FAIL t4-statfs "$out"
+fi
+rmdir "$fsdir"
+
 # --- t5 no-ptrace proof: TracerPid == 0 ---------------------------------
 guest /bin/sh -c 'sleep 4' &
 gpid=$!

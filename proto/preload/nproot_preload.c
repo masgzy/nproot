@@ -105,6 +105,8 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/vfs.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/uio.h>
@@ -312,6 +314,12 @@ static int      (*real_open)(const char *, int, ...);
 static int      (*real_openat)(int, const char *, int, ...);
 static int      (*real_creat)(const char *, mode_t);
 static int      (*real_stat)(const char *, struct stat *);
+static int      (*real_statvfs)(const char *, struct statvfs *);
+static int      (*real_statfs)(const char *, struct statfs *);
+#ifdef __GLIBC__
+static int      (*real_statvfs64)(const char *, struct statvfs64 *);
+static int      (*real_statfs64)(const char *, struct statfs64 *);
+#endif
 static int      (*real_lstat)(const char *, struct stat *);
 static int      (*real_fstatat)(int, const char *, struct stat *, int);
 static int      (*real_access)(const char *, int);
@@ -458,6 +466,12 @@ static void init_real_all(void)
         real_openat = dlsym(RTLD_NEXT, "openat");
         real_creat = dlsym(RTLD_NEXT, "creat");
         real_stat = dlsym(RTLD_NEXT, "stat");
+        real_statvfs = dlsym(RTLD_NEXT, "statvfs");
+        real_statfs = dlsym(RTLD_NEXT, "statfs");
+#ifdef __GLIBC__
+        real_statvfs64 = dlsym(RTLD_NEXT, "statvfs64");
+        real_statfs64 = dlsym(RTLD_NEXT, "statfs64");
+#endif
         real_lstat = dlsym(RTLD_NEXT, "lstat");
         real_fstatat = dlsym(RTLD_NEXT, "fstatat");
         real_access = dlsym(RTLD_NEXT, "access");
@@ -2298,6 +2312,23 @@ static void fake_ids_stat(void *st, uid_t *uid, gid_t *gid)
                 *gid = 0;
         }
 }
+
+/* APT checks free space by pathname. libc's internal filesystem calls
+ * need not pass through our stat wrappers. musl aliases the 64 variants. */
+#define WRAP_FS_STATS(fn)                                             \
+        int fn(const char *path, struct fn *st)                       \
+        {                                                             \
+                char buf[PATH_MAX];                                   \
+                init_real_all_once();                                 \
+                return real_##fn(xlate_follow(buf, sizeof(buf), path), st); \
+        }
+WRAP_FS_STATS(statvfs)
+WRAP_FS_STATS(statfs)
+#ifdef __GLIBC__
+WRAP_FS_STATS(statvfs64)
+WRAP_FS_STATS(statfs64)
+#endif
+#undef WRAP_FS_STATS
 
 int stat(const char *path, struct stat *st)
 {
