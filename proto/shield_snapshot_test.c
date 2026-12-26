@@ -27,9 +27,19 @@
 int main(void)
 {
         const char *path = "/tmp/nproot-shield-test.bin";
+#if defined(__aarch64__)
+        static const uint32_t stub[] = { 0xD2800008u | (NR_TEST << 5),
+                                        0xD4000001u };
+        static const uint32_t rep[] = { 0x928004A0u, 0xD503201Fu };
+        const int writes_per_stub = 2;
+#else
         unsigned char stub[7] = { 0xB8, (NR_TEST & 0xFF),
                                   (NR_TEST >> 8) & 0xFF, 0x00, 0x00,
                                   0x0F, 0x05 };
+        static const unsigned char rep[7] =
+                { 0xB8, 0xDA, 0xFF, 0xFF, 0xFF, 0x90, 0x90 };
+        const int writes_per_stub = 1;
+#endif
         unsigned char *map, *snap;
         uintptr_t start;
         size_t off;
@@ -119,12 +129,12 @@ int main(void)
         }
         {
                 int applied = shield_apply_patches();
-                static const unsigned char rep[7] =
-                        { 0xB8, 0xDA, 0xFF, 0xFF, 0xFF, 0x90, 0x90 };
+                /* AArch64 queues one write per instruction. */
+                int expect_writes = expect_hits * writes_per_stub;
 
                 munmap(snap, MAP_LEN);
-                printf("applied=%d (expect %d)\n", applied, expect_hits);
-                if (applied != expect_hits) {
+                printf("applied=%d (expect %d)\n", applied, expect_writes);
+                if (applied != expect_writes) {
                         rc = 4;
                 } else if (memcmp(map + 0x100, rep, sizeof(rep)) != 0) {
                         printf("FAIL: guest stub at +0x100 not patched\n");
@@ -133,7 +143,7 @@ int main(void)
                 /* A patch queued against a 0xFF-filled snapshot page
                  * would have memcpy'd into the beyond-EOF mapping and
                  * SIGBUSed the test right here -- reaching this line
-                 * with applied == expect_hits is the proof. */
+                 * with applied == expect_writes is the proof. */
         }
         if (rc == 0)
                 printf("PASS: bad pages skipped, readable stubs found "

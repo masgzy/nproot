@@ -18,6 +18,8 @@ CC      ?= cc
 # Debian 12 guest.  gnu17 keeps the shim loadable on old glibcs.
 CFLAGS  ?= -O2 -Wall -Wextra -std=gnu17
 MUSL_CC ?= musl-gcc
+# A glibc-hosted AArch64 libgcc can import __getauxval into musl DSOs.
+MUSL_ARCH_FLAGS = $(if $(filter aarch64%,$(shell $(MUSL_CC) -dumpmachine)),-mno-outline-atomics)
 ZIG     ?= zig
 # Same-zip assertion: the shim must carry the same version string as
 # the launcher (which gets it from src/GNUmakefile's build.h, same
@@ -39,7 +41,7 @@ launcher/nproot-lite: launcher/nproot-lite.c
 
 # The shim interposes guest libc, so a musl guest needs a musl-built shim.
 preload/libnproot-musl.so: preload/nproot_preload.c
-	$(MUSL_CC) $(CFLAGS) -fPIC -shared $(BID) -o $@ $<
+	$(MUSL_CC) $(CFLAGS) $(MUSL_ARCH_FLAGS) -fPIC -shared $(BID) -o $@ $<
 
 check: all
 	./run-tests.sh
