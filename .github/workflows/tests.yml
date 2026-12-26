@@ -171,7 +171,7 @@ jobs:
           make -C proto all preload/libnproot-musl.so
           echo "nameserver 8.8.8.8" | sudo tee /tmp/ufs/alpine/etc/resolv.conf
           echo "nameserver 8.8.8.8" | sudo tee /tmp/ufs/ubuntu/etc/resolv.conf
-          ROOTFS=/tmp/ufs/alpine ./proto/run-tests.sh
+          SHEBANG_CC=musl-gcc ROOTFS=/tmp/ufs/alpine ./proto/run-tests.sh
           # The runner and Ubuntu both use glibc. Use a genuinely foreign
           # dynamic executable for the reverse direction of t9.
           mkdir -p "$RUNNER_TEMP/musl-bin"
