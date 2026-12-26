@@ -1202,12 +1202,6 @@ void proto_launch(Tracee *tracee, char *const argv[])
         setenv("NPROOT_ROOT", root, 1);
         setenv("NPROOT_LOADER", loaderbuf, 1);
 
-        /* A static initial ELF cannot ride the guest loader (musl's
-         * ld.so refuses it with "Not a valid dynamic program").  Run it
-         * natively while retaining the routing environment above. */
-        if (elf_is_static(progbuf) == 1)
-                exec_static_native(tracee, progbuf, argv);
-
         /* environment for the shim */
         set_binds_env(tracee);
         /* the compatibility layer: a guest ELF without a dynamic
@@ -1303,6 +1297,13 @@ void proto_launch(Tracee *tracee, char *const argv[])
                 setenv("LD_LIBRARY_PATH", withglue, 1);
         } else
                 setenv("LD_LIBRARY_PATH", lpath, 1);
+
+        /* A static initial ELF cannot ride the guest loader (musl's
+         * ld.so refuses it with "Not a valid dynamic program").  Run it
+         * natively only after the complete guest loader environment is
+         * ready; policy helpers use it for their subsequent exec. */
+        if (elf_is_static(progbuf) == 1)
+                exec_static_native(tracee, progbuf, argv);
 
         /* working directory */
         wdir = (tracee->fs != NULL) ? tracee->fs->cwd : NULL;
