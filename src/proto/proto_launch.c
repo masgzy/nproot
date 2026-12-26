@@ -1298,6 +1298,30 @@ void proto_launch(Tracee *tracee, char *const argv[])
         } else
                 setenv("LD_LIBRARY_PATH", lpath, 1);
 
+        /* ptrace-only feature, now implemented for proto too: the
+         * guest is exec'd from a child while this process stays behind as
+         * a supervisor.  This must happen before the static-helper exec:
+         * exec_static_native() does not return, so placing the fork after
+         * it leaves --kill-on-exit without a supervisor. */
+        if (tracee->killall_on_exit) {
+                if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) < 0)
+                        note(tracee, WARNING, SYSTEM,
+                             "无法设置孤儿进程监督器，--kill-on-exit 可能漏杀后代");
+
+                pid_t guest = nproot_fork();
+
+                if (guest < 0) {
+                        note(tracee, WARNING, USER,
+                             "无法创建监督进程，--kill-on-exit 在 proto 后端下不生效");
+                } else if (guest > 0) {
+                        (void)setpgid(guest, guest);
+                        proto_supervise(tracee, guest);
+                        _exit(0);
+                } else {
+                        setpgid(0, 0);
+                }
+        }
+
         /* A static initial ELF cannot ride the guest loader (musl's
          * ld.so refuses it with "Not a valid dynamic program").  Run it
          * natively only after the complete guest loader environment is
@@ -1329,42 +1353,6 @@ void proto_launch(Tracee *tracee, char *const argv[])
                      wdir);
                 if (chdir(root) < 0)
                         goto fail;
-        }
-
-        /* ptrace-only feature, now implemented for proto too: the
-         * guest is exec'd from a child while this process stays
-         * behind as a supervisor (see proto_supervise). */
-        if (tracee->killall_on_exit) {
-                /* Install the subreaper before forking.  Doing this in the
-                 * supervisor after the fork races a short-lived guest: a
-                 * child that exits before prctl() completes is reparented to
-                 * init and can escape the orphan sweep below. */
-                if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) < 0)
-                        note(tracee, WARNING, SYSTEM,
-                             "无法设置孤儿进程监督器，--kill-on-exit 可能漏杀后代");
-
-                /* musl fork() = legacy SYS_fork(57), trapped on
-                 * Android 15 x86_64; the child execs right away, so a
-                 * raw clone is a drop-in fork here (fileat.h). */
-                pid_t guest = nproot_fork();
-
-                if (guest < 0) {
-                        note(tracee, WARNING, USER,
-                             "无法创建监督进程，--kill-on-exit 在 proto 后端下不生效");
-                } else if (guest > 0) {
-                        /* Close the small race before the child can exec:
-                         * either side may establish the new process group. */
-                        (void)setpgid(guest, guest);
-                        proto_supervise(tracee, guest);
-                        /* never returns */
-                        _exit(0);
-                } else {
-                        /* child: lead a fresh process group so the
-                         * supervisor can signal the whole container
-                         * with one killpg(); the terminal stays where
-                         * it is, the supervisor hands it over. */
-                        setpgid(0, 0);
-                }
         }
 
         /* exec the guest loader; from here on the shim is in charge */
