@@ -1195,16 +1195,20 @@ void proto_launch(Tracee *tracee, char *const argv[])
                         applet_arg = ob;
         }
 
+        /* Static helpers cannot ride the guest loader themselves, but
+         * they may exec a dynamic guest command after installing a
+         * policy.  Publish the guest root and loader before native exec
+         * so such a helper can hand that command to the right loader. */
+        setenv("NPROOT_ROOT", root, 1);
+        setenv("NPROOT_LOADER", loaderbuf, 1);
+
         /* A static initial ELF cannot ride the guest loader (musl's
          * ld.so refuses it with "Not a valid dynamic program").  Run it
-         * natively instead -- no translation, exactly what the CI
-         * policy-helper design and static entrypoints expect. */
+         * natively while retaining the routing environment above. */
         if (elf_is_static(progbuf) == 1)
                 exec_static_native(tracee, progbuf, argv);
 
         /* environment for the shim */
-        setenv("NPROOT_ROOT", root, 1);
-        setenv("NPROOT_LOADER", loaderbuf, 1);
         set_binds_env(tracee);
         /* the compatibility layer: a guest ELF without a dynamic
          * loader (apk's busybox triggers, static Go programs) cannot
