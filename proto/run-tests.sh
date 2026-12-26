@@ -101,10 +101,10 @@ else
 fi
 
 # --- t4 stat ------------------------------------------------------------
-if guest /bin/stat /bin/ls >/dev/null 2>&1; then
+if out=$(guest /bin/stat /bin/ls 2>&1); then
         report PASS t4-stat "stat /bin/ls"
 else
-        report FAIL t4-stat "stat /bin/ls failed"
+        report FAIL t4-stat "stat /bin/ls failed (rc=$?): $out"
 fi
 
 # --- t5 no-ptrace proof: TracerPid == 0 ---------------------------------
@@ -378,17 +378,17 @@ fi
 # belongs to another libc family (bionic on Android, host glibc for a
 # musl guest).  Rerouting used to end in guest-loader relocation
 # errors -- the "apt crashes inside Alpine" failure.
-HOST_ECHO=/bin/echo
+HOST_ECHO=${HOST_ECHO:-/bin/echo}
 if [ -x "$HOST_ECHO" ]; then
-        got=$(NPROOT_BINDS="/bin:/host-bin" \
-                guest /bin/sh -c '/host-bin/echo host-native-ok' 2>/dev/null)
+        got=$(NPROOT_BINDS="${HOST_ECHO%/*}:/host-bin" \
+                guest /bin/sh -c '/host-bin/echo host-native-ok')
         if [ "$got" = "host-native-ok" ]; then
                 report PASS t9-foreign-libc "host binary exec'd natively"
         else
                 report FAIL t9-foreign-libc "got '$got'"
         fi
 else
-        report SKIP t9-foreign-libc "no host /bin/echo"
+        report SKIP t9-foreign-libc "no host $HOST_ECHO"
 fi
 
 # --- t10 glibc boot: bash runs its full startup ------------------------
@@ -598,7 +598,10 @@ elif ! { ls "$ROOTFS"/lib*/ld-linux-* >/dev/null 2>&1 || \
 elif [ ! -d /dev/shm ] || [ ! -w /dev/shm ]; then
         report SKIP t17-linkat-copy "needs a writable /dev/shm tmpfs"
 else
-        t17dir=$(mktemp -d /dev/shm/nproot-linkat.XXXXXX)
+        # Keep scratch data on tmpfs, but load the executable from the
+        # guest tree. The loader does not translate /dev/shm itself.
+        t17dir=$(mktemp -d /dev/shm/nproot-linkat.XXXXXX) || exit 1
+        t17bin=$(mktemp "$ROOTFS/tmp/linkat-copy.XXXXXX") || exit 1
         cat > "$t17dir/linkat-copy.c" <<'EOF'
 #define _GNU_SOURCE
 #include <errno.h>
@@ -692,9 +695,9 @@ int main(int argc, char **argv)
 }
 EOF
         if cc -O2 -Wall -Wextra "$t17dir/linkat-copy.c" \
-                -o "$t17dir/linkat-copy" 2>/dev/null; then
+                -o "$t17bin" 2>/dev/null; then
                 out=$("$LITE" -r "$ROOTFS" -- \
-                        "$t17dir/linkat-copy" "$t17dir" 2>&1)
+                        "/tmp/${t17bin##*/}" "$t17dir" 2>&1)
                 st=$?
                 case "$st:$out" in
                 0:*linkat-copy-ok*)
@@ -710,6 +713,7 @@ EOF
         else
                 report SKIP t17-linkat-copy "host compiler cannot build the probe"
         fi
+        rm -f "$t17bin"
         rm -rf "$t17dir"
 fi
 
