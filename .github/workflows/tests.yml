@@ -166,6 +166,9 @@ jobs:
         # Network-dependent tests skip cleanly on egress-less hosts.
         run: |
           set -eux
+          # Build the standalone launcher and both on-disk shims only
+          # after the embedded-only smoke tests above.
+          make -C proto all preload/libnproot-musl.so
           echo "nameserver 8.8.8.8" | sudo tee /tmp/ufs/alpine/etc/resolv.conf
           echo "nameserver 8.8.8.8" | sudo tee /tmp/ufs/ubuntu/etc/resolv.conf
           ROOTFS=/tmp/ufs/alpine ./proto/run-tests.sh
@@ -430,7 +433,7 @@ jobs:
                 /bin/t8pol --policy /tmp/ufs/ubuntu/tmp/policy12.txt --mode strict -- \
                 /bin/bash -c 'echo policy-survivor-$((41+1))' \
                 2>/tmp/policy.err) \
-            || { echo "=== stderr ==="; cat /tmp/policy.err; exit 1; }
+            || { rc=$?; echo "=== Android 12: rc=$rc ==="; cat /tmp/policy.err; exit "$rc"; }
           test "$out" = "policy-survivor-42"
           grep -q 'seccomp' /tmp/policy.err
 
@@ -443,7 +446,7 @@ jobs:
                 ./src/nproot -r /tmp/ufs/ubuntu -- \
                 /bin/t8pol --policy /tmp/ufs/ubuntu/tmp/policy15.txt --mode strict -- \
                 /bin/bash -c 'echo a15-survivor' 2>/tmp/policy15.err) \
-            || { echo "=== stderr ==="; cat /tmp/policy15.err; exit 1; }
+            || { rc=$?; echo "=== Android 15: rc=$rc ==="; cat /tmp/policy15.err; exit "$rc"; }
           test "$out" = "a15-survivor"
 
       - name: kill-on-exit reaps orphans under the policy
