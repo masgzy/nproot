@@ -28,6 +28,8 @@
 #   t12 host leak:      TMPDIR/LD_PRELOAD/LD_LIBRARY_PATH entries
 #                       under the Termux prefix are dropped
 #   t13 keep-env:       NPROOT_KEEP_ENV=1 disables the isolation
+#   t18 execvp PATH:    preserves empty/relative components and honors
+#                       an explicitly set PATH
 
 set -u
 
@@ -794,6 +796,84 @@ EOF
         rm -f "$t17bin"
         rm -rf "$t17dir"
 fi
+
+# --- t18 execvp PATH search semantics ----------------------------------
+t18dir=$(mktemp -d "$ROOTFS/tmp/nproot-execvp.XXXXXX") || exit 1
+t18guest="/tmp/${t18dir##*/}"
+t18bin="$t18dir/execvp-probe"
+t18default=$(mktemp "$ROOTFS/bin/nproot-execvp.XXXXXX") || exit 1
+t18name=${t18default##*/}
+cat > "$t18dir/execvp-probe.c" <<'EOF'
+#define _GNU_SOURCE
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+int main(int argc, char **argv)
+{
+        if (argc != 4)
+                return 90;
+        if (strcmp(argv[1], "unset") == 0)
+                unsetenv("PATH");
+        else if (setenv("PATH", argv[1], 1) != 0)
+                return 90;
+        if (chdir(argv[2]) != 0)
+                return 90;
+        char *child[] = { argv[3], NULL };
+        execvp(argv[3], child);
+        puts(errno == ENOENT ? "ENOENT" : errno == EACCES ? "EACCES" : "other error");
+        return 91;
+}
+EOF
+if ${SHEBANG_CC:-cc} -O2 -Wall -Wextra "$t18dir/execvp-probe.c" -o "$t18bin"; then
+        t18work="$t18dir"
+        mkdir -p "$t18work/tools" "$t18work/first" "$t18work/blocked"
+        printf '#!/bin/sh\necho CWD_TOOL\n' > "$t18work/cwdtool"
+        printf '#!/bin/sh\necho RELATIVE_TOOL\n' > "$t18work/tools/cwdtool"
+        printf '#!/bin/sh\necho DEFAULT_TOOL\n' > "$t18default"
+        printf '#!/bin/sh\necho FIRST_TOOL\n' > "$t18work/first/ordertool"
+        printf '#!/bin/sh\necho SECOND_TOOL\n' > "$t18work/tools/ordertool"
+        printf '#!/bin/sh\necho DENIED_TOOL\n' > "$t18work/blocked/deniedtool"
+        printf '#!/bin/sh\necho ALLOWED_TOOL\n' > "$t18work/tools/deniedtool"
+        chmod +x "$t18work/cwdtool" "$t18default" \
+                "$t18work/first/ordertool" "$t18work/tools/ordertool" \
+                "$t18work/tools/cwdtool" "$t18work/tools/deniedtool"
+        chmod 644 "$t18work/blocked/deniedtool"
+        t18fails=0
+        for spec in 'tools|cwdtool|RELATIVE_TOOL' '|cwdtool|CWD_TOOL' \
+                'missing::tools|cwdtool|CWD_TOOL' "first|$t18name|ENOENT" \
+                "$t18guest/first:tools|ordertool|FIRST_TOOL" \
+                'blocked:tools|deniedtool|ALLOWED_TOOL' \
+                'blocked:missing|deniedtool|EACCES' \
+                "unset|$t18name|DEFAULT_TOOL" 'missing|./cwdtool|CWD_TOOL' \
+                "missing|$t18guest/cwdtool|CWD_TOOL"; do
+                t18path=${spec%%|*}; t18rest=${spec#*|}
+                t18cmd=${t18rest%%|*}; t18want=${t18rest#*|}
+                t18status=0
+                out=$(guest "$t18guest/execvp-probe" "$t18path" \
+                        "$t18guest" "$t18cmd" 2>&1) || t18status=$?
+                case "$t18want" in
+                        ENOENT|EACCES) t18wantstatus=91 ;;
+                        *) t18wantstatus=0 ;;
+                esac
+                if [ "$out" != "$t18want" ] || [ "$t18status" -ne "$t18wantstatus" ]; then
+                        printf 'PATH=%s, %s: expected %s (rc=%s), got %s (rc=%s)\n' \
+                                "$t18path" "$t18cmd" "$t18want" "$t18wantstatus" "$out" "$t18status"
+                        t18fails=$((t18fails + 1))
+                fi
+        done
+        if [ "$t18fails" -eq 0 ]; then
+                report PASS t18-execvp-path "PATH components, defaults, ordering, and slash paths"
+        else
+                report FAIL t18-execvp-path "$t18fails PATH search cases differed"
+        fi
+else
+        report SKIP t18-execvp-path "host compiler cannot build the probe"
+fi
+rm -rf "$t18dir"
+rm -f "$t18default"
 
 echo "----------------------------------------"
 echo "summary: $pass passed, $fail failed, $skipped skipped"

@@ -6363,44 +6363,55 @@ int execvp(const char *file, char *const argv[])
 {
         char buf[PATH_MAX];
         const char *p;
+        int seen_eacces = 0;
 
         init_real_all_once();
-        if (file != NULL && file[0] == '/')
-                return do_execve(file, argv, environ);
+        if (file[0] == '\0') {
+                errno = ENOENT;
+                return -1;
+        }
 
         /* a slash means a (relative) path, not a PATH search name --
          * musl and glibc agree; apk execs its triggers this way */
-        if (file != NULL && strchr(file, '/') != NULL)
+        if (strchr(file, '/') != NULL)
                 return do_execve(file, argv, environ);
 
-        /* search the guest PATH ourselves; fall back to common dirs */
+        /* Search each guest PATH component, including empty and relative
+         * entries.  Only an unset PATH uses the libc default. */
         p = getenv("PATH");
-        if (p != NULL) {
-                char pathbuf[PATH_MAX];
-                char *save = NULL;
+        if (p == NULL)
+#ifdef __GLIBC__
+                p = "/bin:/usr/bin";
+#else
+                p = "/usr/local/bin:/bin:/usr/bin";
+#endif
+        for (;;) {
+                const char *end = strchr(p, ':');
+                size_t len = end != NULL ? (size_t)(end - p) : strlen(p);
+                int n;
 
-                snprintf(pathbuf, sizeof(pathbuf), "%s", p);
-                for (char *dir = strtok_r(pathbuf, ":", &save); dir != NULL;
-                     dir = strtok_r(NULL, ":", &save)) {
-                        if (dir[0] != '/')
-                                continue;
-                        snprintf(buf, sizeof(buf), "%s/%s", dir, file);
-                        if (access(buf, X_OK) == 0)
-                                return do_execve(buf, argv, environ);
+                if (len >= sizeof(buf))
+                        n = -1;
+                else if (len == 0)
+                        n = snprintf(buf, sizeof(buf), "%s", file);
+                else
+                        n = snprintf(buf, sizeof(buf), "%.*s/%s",
+                                     (int)len, p, file);
+                if (n >= 0 && (size_t)n < sizeof(buf)) {
+                        /* Loader and shebang routing can open an image
+                         * without the kernel checking its execute bit. */
+                        if (faccessat(AT_FDCWD, buf, X_OK, AT_EACCESS) == 0)
+                                do_execve(buf, argv, environ);
+                        if (errno == EACCES)
+                                seen_eacces = 1;
+                        else if (errno != ENOENT && errno != ENOTDIR)
+                                return -1;
                 }
+                if (end == NULL)
+                        break;
+                p = end + 1;
         }
-        {
-                static const char *bindirs[] =
-                        { "/bin", "/usr/bin", "/sbin", "/usr/sbin", NULL };
-                int i;
-
-                for (i = 0; bindirs[i] != NULL; i++) {
-                        snprintf(buf, sizeof(buf), "%s/%s", bindirs[i], file);
-                        if (access(buf, X_OK) == 0)
-                                return do_execve(buf, argv, environ);
-                }
-        }
-        errno = ENOENT;
+        errno = seen_eacces ? EACCES : ENOENT;
         return -1;
 }
 
