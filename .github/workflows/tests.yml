@@ -172,7 +172,17 @@ jobs:
           echo "nameserver 8.8.8.8" | sudo tee /tmp/ufs/alpine/etc/resolv.conf
           echo "nameserver 8.8.8.8" | sudo tee /tmp/ufs/ubuntu/etc/resolv.conf
           ROOTFS=/tmp/ufs/alpine ./proto/run-tests.sh
-          ROOTFS=/tmp/ufs/ubuntu ./proto/run-tests.sh
+          # The runner and Ubuntu both use glibc. Use a genuinely foreign
+          # dynamic executable for the reverse direction of t9.
+          mkdir -p "$RUNNER_TEMP/musl-bin"
+          musl-gcc -x c -o "$RUNNER_TEMP/musl-bin/echo" - <<'EOF'
+          #include <stdio.h>
+          int main(int argc, char **argv) {
+              return argc != 2 || puts(argv[1]) < 0;
+          }
+          EOF
+          test "$("$RUNNER_TEMP/musl-bin/echo" ok)" = ok
+          HOST_ECHO="$RUNNER_TEMP/musl-bin/echo" ROOTFS=/tmp/ufs/ubuntu ./proto/run-tests.sh
 
       - name: musl guest through the embedded musl shim
         run: |
