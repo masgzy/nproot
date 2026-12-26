@@ -824,13 +824,16 @@ struct sc_patch {
         int max_hits;       /* refuse the patch above this count */
 };
 
+/* Emulate only the syscall. Returning here skips libc's conversion of
+ * -ENOSYS to -1 and errno, so pthread_create can report success without
+ * starting a thread instead of falling back to clone. */
 #if defined(__x86_64__)
 /* mov eax, 435 ; syscall */
 static const unsigned char pat_clone3[] =
         { 0xB8, 0xB3, 0x01, 0x00, 0x00, 0x0F, 0x05 };
-/* mov eax, -ENOSYS ; ret ; nop */
+/* mov rax, -ENOSYS (sign-extend imm32 for the 64-bit error check) */
 static const unsigned char rep_enosys[] =
-        { 0xB8, 0xDA, 0xFF, 0xFF, 0xFF, 0xC3, 0x90 };
+        { 0x48, 0xC7, 0xC0, 0xDA, 0xFF, 0xFF, 0xFF };
 static const struct sc_patch sc_patches[] = {
         { "clone3", pat_clone3, sizeof(pat_clone3),
           rep_enosys, sizeof(rep_enosys), 1 },
@@ -840,8 +843,8 @@ static const struct sc_patch sc_patches[] = {
  * (clone3 lives in glibc's own .S files). */
 static const unsigned int pat_clone3_x8[] =
         { 0xD2803668u, 0xD4000001u };   /* 435 */
-/* movn x0, #0x25 (= ~37 = -ENOSYS) ; ret */
-static const unsigned int rep_enosys[] = { 0x928004A0u, 0xD65F03C0u };
+/* movn x0, #0x25 (= ~37 = -ENOSYS) ; nop */
+static const unsigned int rep_enosys[] = { 0x928004A0u, 0xD503201Fu };
 static const struct sc_patch sc_patches[] = {
         { "clone3(x8)", pat_clone3_x8, sizeof(pat_clone3_x8),
           rep_enosys, sizeof(rep_enosys), 1 },
@@ -894,6 +897,8 @@ static int patch_one_range(uintptr_t start, uintptr_t end,
                         return 0;
                 }
                 memcpy((void *)hits[i], sp->rep, sp->rep_len);
+                __builtin___clear_cache((char *)hits[i],
+                                        (char *)hits[i] + sp->rep_len);
                 mprotect((void *)page, endp - page, PROT_READ | PROT_EXEC);
         }
         dbg("%s patched to ENOSYS at %p (x%d)", sp->name,
@@ -7079,6 +7084,29 @@ long syscall(long number, ...)
         for (i = 0; i < 6; i++)
                 a[i] = va_arg(ap, long);
         va_end(ap);
+#ifdef SYS_statx
+        /* libuv uses syscall(SYS_statx, ...), not the libc statx symbol.
+         * Keep the glibc symbol untouched and preserve AT_EMPTY_PATH. */
+        if (number == SYS_statx && g_root_len != 0 && a[1] != 0) {
+                const char *path = (const char *)a[1];
+                char buf[PATH_MAX];
+                long rc;
+
+                if (a[2] & AT_SYMLINK_NOFOLLOW)
+                        path = xlate(buf, sizeof(buf), path);
+                else
+                        path = xlate_follow(buf, sizeof(buf), path);
+                rc = real_syscall(number, a[0], path, a[2], a[3], a[4]);
+#ifdef __GLIBC__
+                if (rc == 0 && g_fake_id0) {
+                        struct statx *st = (struct statx *)a[4];
+
+                        st->stx_uid = st->stx_gid = 0;
+                }
+#endif
+                return rc;
+        }
+#endif
         if (number == SYS_execve && a[0] != 0) {
                 /* route the raw syscall through the same exec hooks
                  * (static binaries, Go runtimes) */
