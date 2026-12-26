@@ -4884,6 +4884,47 @@ static int count_dots(const char *s)
 
 /* ---- getaddrinfo --------------------------------------------------- */
 
+/* The shim frees nodes and canonical names separately. libc may instead
+ * share one allocation across a whole result list (notably musl). Copy
+ * fallback answers into the shim's layout and let libc free its own list. */
+static int fallback_getaddrinfo(const char *node, const char *service,
+                                const struct addrinfo *hints,
+                                struct addrinfo **res)
+{
+        struct addrinfo *native, *head = NULL, **next = &head;
+        int rc = real_getaddrinfo(node, service, hints, &native);
+
+        if (rc != 0)
+                return rc;
+        for (const struct addrinfo *p = native; p; p = p->ai_next) {
+                struct addrinfo *ai = malloc(sizeof(*ai) + p->ai_addrlen);
+
+                if (!ai)
+                        goto oom;
+                *ai = *p;
+                ai->ai_next = NULL;
+                *next = ai;
+                next = &ai->ai_next;
+                if (p->ai_addr) {
+                        ai->ai_addr = (struct sockaddr *)(ai + 1);
+                        memcpy(ai->ai_addr, p->ai_addr, p->ai_addrlen);
+                }
+                if (p->ai_canonname) {
+                        ai->ai_canonname = strdup(p->ai_canonname);
+                        if (!ai->ai_canonname)
+                                goto oom;
+                }
+        }
+        real_freeaddrinfo(native);
+        *res = head;
+        return 0;
+
+oom:
+        real_freeaddrinfo(native);
+        freeaddrinfo(head);
+        return EAI_MEMORY;
+}
+
 int getaddrinfo(const char *restrict node, const char *restrict service,
                 const struct addrinfo *restrict hints,
                 struct addrinfo **restrict res)
@@ -5091,7 +5132,7 @@ int getaddrinfo(const char *restrict node, const char *restrict service,
                         /* no guest resolv.conf / no nameserver:
                          * host resolver semantics as the fallback */
                         dbg("resolver: no guest resolv.conf; delegating");
-                        return real_getaddrinfo(node, service, hints, res);
+                        return fallback_getaddrinfo(node, service, hints, res);
                 }
         }
 

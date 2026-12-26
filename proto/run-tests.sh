@@ -584,7 +584,8 @@ if [ -f "$ROOTFS/etc/hosts" ]; then
         t15name="t15-guest-only-host"
         cp "$ROOTFS/etc/hosts" "$ROOTFS/etc/hosts.nproot-t15"
         echo "192.0.2.77 $t15name" >> "$ROOTFS/etc/hosts"
-        out=$(guest /usr/bin/getent hosts "$t15name" 2>/dev/null)
+        # Query the family we inserted. `hosts` can try AAAA via DNS first.
+        out=$(guest /usr/bin/getent ahostsv4 "$t15name" 2>/dev/null)
         if printf '%s' "$out" | grep -q '192\.0\.2\.77'; then
                 report PASS t15-hosts-file "guest /etc/hosts entry resolves"
         else
@@ -615,17 +616,40 @@ else
         report SKIP t15-dns "rootfs has no resolv.conf with nameservers"
 fi
 
+# --- t15c libc fallback and shim-owned results must both be freeable ---
+t15dir=$(mktemp -d "$ROOTFS/tmp/nproot-addrinfo.XXXXXX") || exit 1
+: > "$t15dir/empty"
+if ${SHEBANG_CC:-cc} -O2 -Wall -Wextra "$SELF_DIR/addrinfo_fallback_test.c" \
+        -o "$t15dir/probe"; then
+        if out=$(NPROOT_BINDS="$t15dir/empty:/etc/resolv.conf" \
+                guest "/tmp/${t15dir##*/}/probe" 2>&1) && \
+           [ "$out" = addrinfo-fallback-ok ]; then
+                report PASS t15c-addrinfo "libc fallback and shim results freed"
+        else
+                report FAIL t15c-addrinfo "got '$out'"
+        fi
+else
+        report SKIP t15c-addrinfo "host compiler cannot build the probe"
+fi
+rm -f "$t15dir/probe" "$t15dir/empty"
+rmdir "$t15dir"
+
 # --- t16 package managers: apk update / apt-get update ----------------
 # The user-visible symptom this whole resolver work fixes.  apk/apt
 # speak getaddrinfo (never their own resolv.conf parsing), so they were
 # the canaries.  Network-dependent like t15b; apk's exit status is the
 # assertion (its "OK: N distinct packages" line prints on stdout).
-if [ -x "$ROOTFS/sbin/apk" ] || [ -x "$ROOTFS/usr/bin/apk" ] || \
-   [ -x "$ROOTFS/bin/apk" ]; then
+# Select the binary before running it so another path cannot hide a crash.
+apk_path=
+for candidate in /sbin/apk /usr/bin/apk /bin/apk; do
+        if [ -x "$ROOTFS$candidate" ]; then
+                apk_path=$candidate
+                break
+        fi
+done
+if [ -n "$apk_path" ]; then
         if getent hosts dl-cdn.alpinelinux.org >/dev/null 2>&1; then
-                out=$(guest /sbin/apk update 2>/dev/null || \
-                       guest /usr/bin/apk update 2>/dev/null || \
-                       guest /bin/apk update 2>/dev/null)
+                out=$(guest "$apk_path" update 2>&1)
                 st=$?
                 if [ "$st" -eq 0 ] && printf '%s' "$out" | grep -q '^OK:'; then
                         report PASS t16-apk-update "apk update fetches the indexes"
