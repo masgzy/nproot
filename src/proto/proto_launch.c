@@ -825,8 +825,9 @@ static void resolve_guest_path(char *buf, size_t sz, const char *root)
  *
  *   - the child leads a fresh process group, so one killpg() reaches
  *     everything that did not deliberately change its group;
- *   - this process is a child subreaper, so orphaned grandchildren
- *     reparent here instead of escaping to init, and a /proc/ppid
+ *   - this process is a child subreaper before the guest is forked, so
+ *     orphaned grandchildren reparent here instead of escaping to init,
+ *     and a /proc/ppid
  *     sweep catches the rest (setsid'ed daemons included);
  *   - terminal-oriented signals are forwarded to the guest group;
  *     the foreground is handed to the guest up front and taken back
@@ -845,8 +846,6 @@ static void proto_supervise(Tracee *tracee, pid_t guest)
         int guest_status = 0, status, i;
 
         (void)tracee;
-
-        prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
 
         foreground = isatty(0) && tcgetpgrp(0) == getpgrp();
         if (foreground)
@@ -894,7 +893,7 @@ static void proto_supervise(Tracee *tracee, pid_t guest)
                         char path[64], buf[512];
                         int fd, n;
                         char *p;
-                        pid_t pid, ppid;
+                        pid_t pid, ppid, pgrp;
 
                         if (de->d_name[0] < '0' || de->d_name[0] > '9')
                                 continue;
@@ -915,9 +914,10 @@ static void proto_supervise(Tracee *tracee, pid_t guest)
                         p = strrchr(buf, ')');
                         if (p == NULL)
                                 continue;
-                        /* "state ppid ..." */
-                        ppid = (pid_t)strtol(p + 2 + 2, NULL, 10);
-                        if (ppid == guest || ppid == getpid())
+                        /* "state ppid pgrp ..." */
+                        ppid = (pid_t)strtol(p + 4, &p, 10);
+                        pgrp = (pid_t)strtol(p, NULL, 10);
+                        if (ppid == guest || ppid == getpid() || pgrp == guest)
                                 kill(pid, SIGKILL);
                 }
                 closedir(dir);
@@ -1335,6 +1335,14 @@ void proto_launch(Tracee *tracee, char *const argv[])
          * guest is exec'd from a child while this process stays
          * behind as a supervisor (see proto_supervise). */
         if (tracee->killall_on_exit) {
+                /* Install the subreaper before forking.  Doing this in the
+                 * supervisor after the fork races a short-lived guest: a
+                 * child that exits before prctl() completes is reparented to
+                 * init and can escape the orphan sweep below. */
+                if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) < 0)
+                        note(tracee, WARNING, SYSTEM,
+                             "无法设置孤儿进程监督器，--kill-on-exit 可能漏杀后代");
+
                 /* musl fork() = legacy SYS_fork(57), trapped on
                  * Android 15 x86_64; the child execs right away, so a
                  * raw clone is a drop-in fork here (fileat.h). */
@@ -1344,6 +1352,9 @@ void proto_launch(Tracee *tracee, char *const argv[])
                         note(tracee, WARNING, USER,
                              "无法创建监督进程，--kill-on-exit 在 proto 后端下不生效");
                 } else if (guest > 0) {
+                        /* Close the small race before the child can exec:
+                         * either side may establish the new process group. */
+                        (void)setpgid(guest, guest);
                         proto_supervise(tracee, guest);
                         /* never returns */
                         _exit(0);
