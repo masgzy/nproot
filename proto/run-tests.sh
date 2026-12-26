@@ -11,6 +11,7 @@
 #   t1  isolation:      guest /etc/hostname is the rootfs one
 #   t2  root listing:   guest ls / shows the rootfs content
 #   t3  exec chain:     guest sh -c 'cat ...' works (execve reroute)
+#   t3b shebang argv:   execve passes the script and original arguments
 #   t4  stat:           guest stat /bin/ls works
 #   t5  no ptrace:      TracerPid of the guest process is 0
 #   t6  ptrace compare: the ptrace backend shows TracerPid != 0
@@ -98,6 +99,69 @@ if [ -f "$ROOTFS/etc/hostname" ]; then
         fi
 else
         report SKIP t3-exec-chain "rootfs has no /etc/hostname"
+fi
+
+# --- t3b shebang argv through an explicit execve -------------------------
+# dpkg passes the action (such as "upgrade") as the first argument.
+# A shebang must discard the caller's argv[0], not the action.
+if command -v cc >/dev/null 2>&1; then
+        t3dir=$(mktemp -d "$ROOTFS/tmp/nproot-shebang.XXXXXX") || exit 1
+        t3bin="$t3dir/execve-probe"
+        t3script="$t3dir/print-args"
+        t3guest="/tmp/${t3dir##*/}"
+        cat > "$t3dir/execve-probe.c" <<'EOF'
+#include <errno.h>
+#include <stdio.h>
+#include <unistd.h>
+extern char **environ;
+int main(int argc, char **argv) {
+        char *args[] = { "caller-argv0", "upgrade", "old-version",
+                         "new-version", 0 };
+        if (argc != 3 || chdir(argv[1]) != 0)
+                return 112;
+        execve(argv[2], args, environ);
+        if (errno == ELOOP && argv[2][0] == '.' ) {
+                puts("ELOOP");
+                return 0;
+        }
+        perror("execve");
+        return 111;
+}
+EOF
+        cat > "$t3script" <<'EOF'
+#!/bin/sh
+printf '%s|%s|%s|%s\n' "$0" "$1" "$2" "$3"
+EOF
+        printf '#!/bin/sh\t-e\t \n' > "$t3dir/interpreter"
+        cat >> "$t3dir/interpreter" <<'EOF'
+case $- in *e*) ;; *) exit 1 ;; esac
+printf '%s|%s|%s|%s|%s|%s\n' "$0" "$1" "$2" "$3" "$4" "$5"
+EOF
+        printf '#!%s/interpreter\t one two\t \n' "$t3guest" > "$t3dir/nested"
+        printf '#!%s/loop\n' "$t3guest" > "$t3dir/loop"
+        chmod +x "$t3script" "$t3dir/interpreter" "$t3dir/nested" "$t3dir/loop"
+        if ${SHEBANG_CC:-cc} -O2 "$t3dir/execve-probe.c" -o "$t3bin"; then
+                check_shebang() {
+                        if out=$(guest "$t3guest/execve-probe" "$t3guest" "$1" 2>&1) &&
+                           [ "$out" = "$2" ]; then
+                                report PASS t3b-shebang-argv "$1"
+                        else
+                                report FAIL t3b-shebang-argv "$1: expected '$2', got '$out'"
+                        fi
+                }
+                check_shebang "$t3guest/print-args" \
+                        "$t3guest/print-args|upgrade|old-version|new-version"
+                check_shebang ./nested \
+                        "$t3guest/interpreter|one two|./nested|upgrade|old-version|new-version"
+                check_shebang ./loop ELOOP
+        else
+                report SKIP t3b-shebang-argv "host compiler cannot build the probe"
+        fi
+        rm -f "$t3bin" "$t3dir/execve-probe.c" "$t3script" \
+                "$t3dir/interpreter" "$t3dir/nested" "$t3dir/loop"
+        rmdir "$t3dir"
+else
+        report SKIP t3b-shebang-argv "host compiler unavailable"
 fi
 
 # --- t4 stat ------------------------------------------------------------

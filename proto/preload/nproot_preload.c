@@ -5946,7 +5946,7 @@ static int resolve_shebang(const char *prog, char *interp, size_t isz,
         char head[256];
         int fd;
         ssize_t n;
-        char *nl, *sp;
+        char *nl, *sp, *end;
 
         fd = real_open(prog, O_RDONLY | O_CLOEXEC);
         if (fd < 0)
@@ -5959,6 +5959,9 @@ static int resolve_shebang(const char *prog, char *interp, size_t isz,
         nl = memchr(head, '\n', (size_t)n);
         if (nl != NULL)
                 *nl = '\0';
+        end = head + strlen(head);
+        while (end > head + 2 && (end[-1] == ' ' || end[-1] == '\t'))
+                *--end = '\0';
         sp = head + 2;
         while (*sp == ' ' || *sp == '\t')
                 sp++;
@@ -5970,7 +5973,7 @@ static int resolve_shebang(const char *prog, char *interp, size_t isz,
         if (*nl != '\0') {
                 char *a = nl + 1;
                 *nl = '\0';
-                while (*a == ' ')
+                while (*a == ' ' || *a == '\t')
                         a++;
                 snprintf(iarg, asz, "%s", a);
         } else {
@@ -6221,10 +6224,14 @@ static int exec_ptrace_reroute(const char *path, char *const argv[],
 
 static int do_execve(const char *path, char *const argv[], char *const envp[])
 {
+        enum { MAX_SCRIPT_DEPTH = 5, SHEBANG_SIZE = 256 };
         static __thread char *nargv[4096];
         static __thread char pbuf[PATH_MAX];
         const char *prog;
-        char interp[PATH_MAX], iarg[64];
+        const char *script = path;
+        char interp[PATH_MAX], relbuf[PATH_MAX];
+        char script_interp[MAX_SCRIPT_DEPTH + 1][SHEBANG_SIZE];
+        char script_arg[MAX_SCRIPT_DEPTH + 1][SHEBANG_SIZE];
         char *const *rest = (char *const *)argv;
         int is_elf, dyn;
         int depth;
@@ -6245,7 +6252,7 @@ static int do_execve(const char *path, char *const argv[], char *const envp[])
          * mirrors it -- so the translation below sees an absolute
          * guest path instead of falling back to a raw host exec. */
         if (path[0] != '/') {
-                char cwd[PATH_MAX], relbuf[PATH_MAX];
+                char cwd[PATH_MAX];
                 const char *gcwd = "/";
 
                 if (real_getcwd(cwd, sizeof(cwd)) != NULL && g_root_len > 0 &&
@@ -6271,35 +6278,47 @@ static int do_execve(const char *path, char *const argv[], char *const envp[])
         prog = pbuf;
         dbg("exec hook: translated to %s", prog);
 
-        for (depth = 0; depth < 4; depth++) {
-                int rc = resolve_shebang(prog, interp, sizeof(interp),
-                                         iarg, sizeof(iarg));
+        for (depth = 0; ; depth++) {
+                char *name = script_interp[depth];
+                char *arg = script_arg[depth];
+                size_t argc = 0, first, prefix;
+                int rc = resolve_shebang(prog, name, SHEBANG_SIZE,
+                                         arg, SHEBANG_SIZE);
                 if (rc < 0)
                         return real_execve(prog, rest, envp);   /* ENOENT etc */
                 if (rc == 0)
-                        goto not_script;
-
-                /* Rebuild argv: interpreter [optional-arg] script rest... */
-                {
-                        int n = 0, i, first;
-
-                        if (iarg[0] != '\0' && depth == 0)
-                                nargv[n++] = iarg;
-                        first = (depth == 0) ? 1 : 0;
-                        for (i = first; rest[i] != NULL && n < 4090; i++)
-                                nargv[n++] = rest[i];
-                        nargv[n] = NULL;
-                        rest = nargv;
-
-                        if (interp[0] == '/')
-                                reroot_guest_abs(pbuf, sizeof(pbuf), interp);
-                        else
-                                snprintf(pbuf, sizeof(pbuf), "%s", interp);
-                        resolve_guest_links(pbuf, sizeof(pbuf));
-                        prog = pbuf;
+                        break;
+                if (depth == MAX_SCRIPT_DEPTH) {
+                        errno = ELOOP;
+                        return -1;
                 }
+                while (rest[argc] != NULL)
+                        argc++;
+                first = argc != 0;
+                prefix = arg[0] != '\0' ? 3 : 2;
+                if (argc - first >= sizeof(nargv) / sizeof(nargv[0]) - prefix) {
+                        errno = E2BIG;
+                        return -1;
+                }
+
+                /* Replace argv[0] and keep guest paths and each layer's
+                 * argument alive independently of the translated path. */
+                memmove(nargv + prefix, rest + first,
+                        (argc - first + 1) * sizeof(nargv[0]));
+                nargv[0] = name;
+                if (prefix == 3)
+                        nargv[1] = arg;
+                nargv[prefix - 1] = (char *)script;
+                rest = nargv;
+                script = name;
+
+                if (name[0] == '/')
+                        reroot_guest_abs(pbuf, sizeof(pbuf), name);
+                else
+                        snprintf(pbuf, sizeof(pbuf), "%s", name);
+                resolve_guest_links(pbuf, sizeof(pbuf));
+                prog = pbuf;
         }
-not_script:
         dyn = elf_interp(prog, interp, sizeof(interp), &is_elf);
         dbg("exec hook: %s is_elf=%d dyn=%d interp=[%s]", prog, is_elf,
             dyn, interp);
@@ -6322,7 +6341,7 @@ not_script:
                 const char *opt = getenv("NPROOT_PTRACE_COMPAT");
 
                 if ((opt == NULL || strcmp(opt, "0") != 0) &&
-                    exec_ptrace_reroute(path, rest, envp) == 0)
+                    exec_ptrace_reroute(depth ? script : path, rest, envp) == 0)
                         return 0;       /* execve never returns on success */
         }
         return real_execve(prog, rest, envp);
