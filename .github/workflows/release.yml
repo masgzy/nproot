@@ -96,6 +96,7 @@ jobs:
           NPROOT_ID="$(git describe --tags --dirty --abbrev=8 --always 2>/dev/null || echo unknown)"
           mkdir -p pkg/preload
           $Z -target aarch64-linux-gnu $ZFLAGS -fPIC -shared \
+            -Wl,--version-script=proto/preload/glibc.map \
             -DNPROOT_PATCH_SYSCALLS=1 -DNPROOT_BUILD_ID="\"$NPROOT_ID\"" \
             -o pkg/preload/libnproot.so proto/preload/nproot_preload.c -ldl
           $Z -target aarch64-linux-musl -dynamic $ZFLAGS -fPIC -shared \
