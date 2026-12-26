@@ -279,6 +279,8 @@ SHIM_CFLAGS = -std=gnu17 -fPIC -shared -O2 -Wall
 # ENOSYS stub (see proto/preload/nproot_preload.c, "third line of
 # defense"); the musl shim must not, so the define is per-target.
 SHIM_GLIBC_CFLAGS = $(SHIM_CFLAGS) -DNPROOT_PATCH_SYSCALLS=1
+# Keep glibc libgcc's __getauxval dependency out of AArch64 musl DSOs.
+MUSL_ARCH_FLAGS = $(if $(filter aarch64%,$(shell $(MUSL_CC) -dumpmachine)),-mno-outline-atomics)
 SHIM_SRC    = $(SRC)../proto/preload/nproot_preload.c
 
 shim-glibc.so: $(SHIM_SRC)
@@ -288,7 +290,7 @@ shim-glibc.so: $(SHIM_SRC)
 shim-musl.so: $(SHIM_SRC)
 ifdef MUSL_CC
 	@mkdir -p $(dir $@)
-	$(MUSL_CC) $(SHIM_CFLAGS) -o $@ $<
+	$(MUSL_CC) $(SHIM_CFLAGS) $(MUSL_ARCH_FLAGS) -o $@ $<
 else
 	$(error MUSL_CC is not set: the musl shim needs musl-gcc (or equivalent))
 endif
