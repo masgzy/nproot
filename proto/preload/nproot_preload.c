@@ -62,11 +62,8 @@
  *     link-map order, so other objects' constructors (libselinux!)
  *     may call our hooks BEFORE our constructor ran.  Every hook
  *     therefore calls init_real_all_once() first.
- *   - statx(2) is deliberately NOT interposed: an unversioned statx
- *     definition in a preloaded object crashed BIND_NOW binaries
- *     (ls/stat on Ubuntu 22.04) at relocation on this kernel.
- *     Guest statx() stays untranslated; coreutils falls back to
- *     fstatat(2), which IS translated.
+ *   - Export statx at GLIBC_2.28 via glibc.map: an unversioned hook
+ *     previously broke relocation of BIND_NOW coreutils binaries.
  *   - the shim must be built against the same libc family as the
  *     guest (glibc shim for Debian/Ubuntu, musl shim for Alpine):
  *     `make libnproot-musl.so`.
@@ -352,10 +349,9 @@ static int      (*real_scandir)(const char *, struct dirent ***,
 static void     *(*real_dlopen)(const char *, int);
 static char     *(*real_getcwd)(char *, size_t);
 static int      (*real_chdir)(const char *);
-#ifndef __GLIBC__
+struct statx;
 static int      (*real_statx)(int, const char *, int, unsigned int,
                               struct statx *);
-#endif
 static int      (*real_execve)(const char *, char *const [], char *const []);
 static int      (*real_execv)(const char *, char *const []);
 static int      (*real_execvp)(const char *, char *const []);
@@ -496,9 +492,7 @@ static void init_real_all(void)
         real_dlopen = dlsym(RTLD_NEXT, "dlopen");
         real_getcwd = dlsym(RTLD_NEXT, "getcwd");
         real_chdir = dlsym(RTLD_NEXT, "chdir");
-#ifndef __GLIBC__
         real_statx = dlsym(RTLD_NEXT, "statx");
-#endif
         real_execve = dlsym(RTLD_NEXT, "execve");
         real_execv = dlsym(RTLD_NEXT, "execv");
         real_execvp = dlsym(RTLD_NEXT, "execvp");
@@ -2291,7 +2285,7 @@ int creat64(const char *path, mode_t mode)
 #endif /* __GLIBC__ */
 
 /* ------------------------------------------------------------------ */
-/* stat family (statx is interposed on musl only -- see below)         */
+/* stat family                                                        */
 /* ------------------------------------------------------------------ */
 
 /* Rewrite ownership to root:0:0 when -0 emulation is on, so guest
@@ -2389,28 +2383,30 @@ int fstatat64(int dirfd, const char *path, struct stat64 *st, int flags)
 }
 #endif /* __GLIBC__ */
 
-#ifndef __GLIBC__
-/* statx: musl guests expose ONE unversioned symbol and busybox plus
- * newer coreutils call it directly, so with no hook their absolute
- * paths hit the HOST filesystem while the very same file exec'ed
- * fine from PATH lookup (device log: "ls /usr/bin/apt-cdrom" ENOENT
- * next to a working apt-cdrom).  musl has no symbol versioning, so
- * defining statx here is safe; the glibc shim keeps it uninterposed
- * on purpose (an unversioned statx definition crashed BIND_NOW glibc
- * binaries at relocation, see the file header) and glibc guests reach
- * every stat through the hooked fstatat instead.  The buffer is
- * passed through untouched: only the path needs translating. */
+/* Coreutils calls libc statx directly and does not fall back to fstatat
+ * when the host happens to have a file at the same path. */
 int statx(int dirfd, const char *pathname, int flags,
           unsigned int mask, struct statx *statxbuf)
 {
         char buf[PATH_MAX];
+        int rc;
 
         init_real_all_once();
-        return real_statx(dirfd,
-                          xlate_follow(buf, sizeof(buf), pathname),
-                          flags, mask, statxbuf);
+        if (real_statx == NULL) {
+                errno = ENOSYS;
+                return -1;
+        }
+        if (flags & AT_SYMLINK_NOFOLLOW)
+                pathname = xlate(buf, sizeof(buf), pathname);
+        else
+                pathname = xlate_follow(buf, sizeof(buf), pathname);
+        rc = real_statx(dirfd, pathname, flags, mask, statxbuf);
+#ifdef __GLIBC__
+        if (rc == 0 && g_fake_id0)
+                statxbuf->stx_uid = statxbuf->stx_gid = 0;
+#endif
+        return rc;
 }
-#endif /* !__GLIBC__ */
 
 /* ------------------------------------------------------------------ */
 /* access / metadata / directory ops                                   */
@@ -7086,7 +7082,7 @@ long syscall(long number, ...)
         va_end(ap);
 #ifdef SYS_statx
         /* libuv uses syscall(SYS_statx, ...), not the libc statx symbol.
-         * Keep the glibc symbol untouched and preserve AT_EMPTY_PATH. */
+         * Preserve AT_EMPTY_PATH here as well. */
         if (number == SYS_statx && g_root_len != 0 && a[1] != 0) {
                 const char *path = (const char *)a[1];
                 char buf[PATH_MAX];

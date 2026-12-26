@@ -101,8 +101,13 @@ else
 fi
 
 # --- t4 stat ------------------------------------------------------------
-if out=$(guest /bin/stat /bin/ls 2>&1); then
-        report PASS t4-stat "stat /bin/ls"
+if out=$(LD_BIND_NOW=1 guest /bin/stat -c '%s:%i' /bin/ls 2>&1); then
+        want=$(stat -c '%s:%i' "$ROOTFS/bin/ls") || exit 1
+        if [ "$out" = "$want" ]; then
+                report PASS t4-stat "stat returned guest size and inode"
+        else
+                report FAIL t4-stat "expected $want, got $out"
+        fi
 else
         report FAIL t4-stat "stat /bin/ls failed (rc=$?): $out"
 fi

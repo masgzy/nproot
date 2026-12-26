@@ -33,8 +33,9 @@ ZFLAGS  ?= -O2 -Wall -Wextra -s -Wl,-z,max-page-size=16384 -Wl,-z,noexecstack
 
 all: preload/libnproot.so launcher/nproot-lite
 
-preload/libnproot.so: preload/nproot_preload.c
-	$(CC) $(CFLAGS) -fPIC -shared -DNPROOT_PATCH_SYSCALLS=1 $(BID) -o $@ $< -ldl
+preload/libnproot.so: preload/nproot_preload.c preload/glibc.map
+	$(CC) $(CFLAGS) -fPIC -shared -DNPROOT_PATCH_SYSCALLS=1 $(BID) \
+	    -Wl,--version-script=preload/glibc.map -o $@ $< -ldl
 
 launcher/nproot-lite: launcher/nproot-lite.c
 	$(CC) $(CFLAGS) -o $@ $<
@@ -64,6 +65,7 @@ android:
 	    -o bin/aarch64/nproot-lite launcher/nproot-lite.c
 	$(ZIG) cc -target aarch64-linux-gnu $(ZFLAGS) -fPIC -shared \
 	    -DNPROOT_PATCH_SYSCALLS=1 $(BID) \
+	    -Wl,--version-script=preload/glibc.map \
 	    -o bin/aarch64/preload/libnproot.so preload/nproot_preload.c -ldl
 	$(ZIG) cc -target aarch64-linux-musl -dynamic $(ZFLAGS) -fPIC -shared \
 	    $(BID) \
@@ -79,6 +81,7 @@ android-x86_64:
 	    -o bin/x86_64/nproot-lite launcher/nproot-lite.c
 	$(ZIG) cc -target x86_64-linux-gnu $(ZFLAGS) -fPIC -shared \
 	    -DNPROOT_PATCH_SYSCALLS=1 $(BID) \
+	    -Wl,--version-script=preload/glibc.map \
 	    -o bin/x86_64/preload/libnproot.so preload/nproot_preload.c -ldl
 	$(ZIG) cc -target x86_64-linux-musl -dynamic $(ZFLAGS) -fPIC -shared \
 	    $(BID) \

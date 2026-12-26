@@ -283,9 +283,10 @@ SHIM_GLIBC_CFLAGS = $(SHIM_CFLAGS) -DNPROOT_PATCH_SYSCALLS=1
 MUSL_ARCH_FLAGS = $(if $(filter aarch64%,$(shell $(MUSL_CC) -dumpmachine)),-mno-outline-atomics)
 SHIM_SRC    = $(SRC)../proto/preload/nproot_preload.c
 
-shim-glibc.so: $(SHIM_SRC)
+shim-glibc.so: $(SHIM_SRC) $(SRC)../proto/preload/glibc.map
 	@mkdir -p $(dir $@)
-	$($(quiet)CC) $(SHIM_GLIBC_CFLAGS) -o $@ $< -ldl
+	$($(quiet)CC) $(SHIM_GLIBC_CFLAGS) \
+	    -Wl,--version-script=$(SRC)../proto/preload/glibc.map -o $@ $< -ldl
 
 shim-musl.so: $(SHIM_SRC)
 ifdef MUSL_CC
